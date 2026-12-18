@@ -147,8 +147,7 @@ impl Answers {
                     "answers: {name} {dir:?} must be an absolute Linux path, written plainly (no `.`, `..`, `//` or trailing `/`)"
                 ));
             }
-            // Compose would read these as separators or variables.
-            if dir.contains([':', '$']) || dir.contains(char::is_whitespace) {
+            if !composable(dir) {
                 return Err(format!(
                     "answers: {name} {dir:?} must not hold `:`, `$` or spaces"
                 ));
@@ -182,6 +181,11 @@ impl Answers {
 /// An absolute path in its one plain spelling: so a string comparison of
 /// two such paths is a comparison of the places they name (symbolic links
 /// aside, which only the machine can resolve, at apply).
+/// Holds nothing Compose would read as a separator or a variable.
+fn composable(p: &str) -> bool {
+    !p.contains([':', '$']) && !p.contains(char::is_whitespace)
+}
+
 pub fn normal_absolute(p: &str) -> bool {
     p.len() > 1
         && p.starts_with('/')
@@ -282,10 +286,12 @@ pub fn ask(
     Ok(a)
 }
 
+/// The same test as `Answers::check`, so a path is refused when asked,
+/// not after every other question.
 fn absolute(s: &str) -> Result<String, &'static str> {
-    normal_absolute(s)
+    (normal_absolute(s) && composable(s))
         .then(|| s.to_string())
-        .ok_or("an absolute Linux path, written plainly")
+        .ok_or("an absolute Linux path, written plainly, without `:`, `$` or spaces")
 }
 
 fn yes_no(s: &str) -> Result<bool, &'static str> {
@@ -409,6 +415,16 @@ mod tests {
         let mut out = Vec::new();
         let a = ask(&mut input, &mut out, false).unwrap();
         assert_eq!(a, Answers::default());
+    }
+
+    #[test]
+    fn a_path_compose_cannot_take_is_asked_again() {
+        let mut input = "\n/srv/my data\n/srv/a:b\n/srv/zerg\n\n\n\n\n".as_bytes();
+        let mut out = Vec::new();
+        let a = ask(&mut input, &mut out, false).unwrap();
+        assert_eq!(a.data_dir, "/srv/zerg");
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("without `:`, `$` or spaces").count(), 2);
     }
 
     #[test]

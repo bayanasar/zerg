@@ -462,16 +462,18 @@ impl Plan {
         for svc in &self.changes.services {
             s += &format!("  {:<9} {}\n", svc.name, svc.component);
         }
-        s += &format!(
-            "Would open TCP {} and make {} directories.\n",
-            self.changes
-                .firewall_open_tcp
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            self.changes.directories.len()
-        );
+        let dirs = self.changes.directories.len();
+        s += &match self.changes.firewall_open_tcp.as_slice() {
+            [] => format!("Would open no port in the firewall and make {dirs} directories.\n"),
+            ports => format!(
+                "Would open TCP {} and make {dirs} directories.\n",
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
         s
     }
 }
@@ -714,6 +716,10 @@ mod tests {
         let p = plan(&f, &a).unwrap();
         assert!(p.ready);
         assert!(p.changes.firewall_open_tcp.is_empty());
+        assert!(p
+            .summary()
+            .contains("Would open no port in the firewall and make"));
+        assert!(!p.summary().contains("TCP  and"));
         f.listening_tcp.push(18443);
         assert!(!plan(&f, &a).unwrap().ready);
     }
