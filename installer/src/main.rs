@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Zerg's installer. v0 does the first two steps of
+//! preflight → plan → a person agrees → apply → verify → rollback:
+//! `preflight` reads the machine and changes nothing; `plan` says what an
+//! install would change. The later steps exist as commands and say they are
+//! not there yet.
+
+mod answers;
+mod facts;
+mod plan;
+mod probe;
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use answers::Answers;
+use facts::Facts;
+
+/// Where preflight tries to connect, unless told otherwise: the model
+/// providers' endpoints and the public source.
+const DEFAULT_EGRESS: [&str; 3] = [
+    "api.minimaxi.com:443",
+    "api.moonshot.cn:443",
+    "github.com:443",
+];
+
+/// Exit codes: 0 done; 1 failed; 3 not in this version; 4 a plan was made
+/// and something blocks the install.
+const NOT_YET: u8 = 3;
+const BLOCKED: u8 = 4;
+
+#[derive(Parser)]
+#[command(version, about = "Zerg's installer: preflight and plan (v0)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Read the machine, change nothing; write the facts as JSON.
+    Preflight {
+        /// Write the facts here instead of to standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A `host:port` to try to reach; repeat for more. Replaces the defaults.
+        #[arg(long)]
+        egress: Vec<String>,
+    },
+    /// Say what an install would change, from facts and answers alone.
+    Plan {
+        #[arg(long)]
+        facts: PathBuf,
+        #[arg(long)]
+        answers: PathBuf,
+        /// Write the plan here instead of to standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Ask the questions, write the answers, run preflight and plan.
+    /// Writes answers.yaml, facts.json and plan.yaml into DIR.
+    Setup {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Not in v0.
+    Apply,
+    /// Not in v0.
+    Verify,
+    /// Not in v0.
+    Rollback,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("zerg: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<u8, String> {
+    match cmd {
+        Cmd::Preflight { out, egress } => {
+            let facts = probe::preflight(&egress_or_default(egress));
+            emit(out.as_deref(), &facts_json(&facts))?;
+            eprint!("{}", facts_summary(&facts));
+            Ok(0)
+        }
+        Cmd::Plan {
+            facts,
+            answers,
+            out,
+        } => {
+            let facts: Facts =
+                serde_json::from_str(&read(&facts)?).map_err(|e| format!("facts: {e}"))?;
+            let answers = Answers::from_yaml(&read(&answers)?)?;
+            let plan = plan::plan(&facts, &answers)?;
+            emit(out.as_deref(), &plan.to_yaml())?;
+            eprint!("{}", plan.summary());
+            Ok(if plan.ready { 0 } else { BLOCKED })
+        }
+        Cmd::Setup { dir } => {
+            let facts = probe::preflight(&egress_or_default(Vec::new()));
+            eprint!("{}", facts_summary(&facts));
+            let stdin = io::stdin();
+            let answers = answers::ask(
+                &mut stdin.lock(),
+                &mut io::stderr(),
+                facts.os.family == "windows",
+            )
+            .map_err(|e| format!("setup: {e}"))?;
+            let plan = plan::plan(&facts, &answers)?;
+            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            emit(Some(&dir.join("answers.yaml")), &answers.to_yaml())?;
+            emit(Some(&dir.join("facts.json")), &facts_json(&facts))?;
+            emit(Some(&dir.join("plan.yaml")), &plan.to_yaml())?;
+            eprint!("{}", plan.summary());
+            eprintln!(
+                "Wrote answers.yaml, facts.json and plan.yaml in {}. The same plan again:\n  zerg plan --facts facts.json --answers answers.yaml",
+                dir.display()
+            );
+            Ok(if plan.ready { 0 } else { BLOCKED })
+        }
+        Cmd::Apply | Cmd::Verify | Cmd::Rollback => {
+            eprintln!("zerg: not in this version; v0 has preflight, plan and setup");
+            Ok(NOT_YET)
+        }
+    }
+}
+
+fn egress_or_default(given: Vec<String>) -> Vec<String> {
+    if given.is_empty() {
+        DEFAULT_EGRESS.iter().map(|s| s.to_string()).collect()
+    } else {
+        given
+    }
+}
+
+fn facts_json(facts: &Facts) -> String {
+    serde_json::to_string_pretty(facts).expect("facts serialise") + "\n"
+}
+
+fn facts_summary(f: &Facts) -> String {
+    let gib = |b: u64| b / (1024 * 1024 * 1024);
+    let mut s = format!(
+        "{} ({} {}, {}{}), {} CPUs, {} GiB memory, {} GPU(s), {} ports listening\n",
+        f.os.hostname,
+        f.os.name,
+        f.os.version,
+        f.os.arch,
+        match f.os.wsl {
+            Some(2) => ", WSL2",
+            Some(_) => ", WSL1",
+            None => "",
+        },
+        f.cpu.logical,
+        gib(f.memory.total_bytes),
+        f.gpus.len(),
+        f.listening_tcp.len()
+    );
+    for (check, why) in &f.unknown {
+        s += &format!("  not read: {check}: {why}\n");
+    }
+    s
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn emit(out: Option<&Path>, text: &str) -> Result<(), String> {
+    match out {
+        Some(p) => fs::write(p, text).map_err(|e| format!("{}: {e}", p.display())),
+        None => io::stdout()
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("stdout: {e}")),
+    }
+}

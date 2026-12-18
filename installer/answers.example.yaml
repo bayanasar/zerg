@@ -1,0 +1,8 @@
+version: 1
+tier: base
+portal_domain: zerg.internal
+data_dir: /srv/zerg
+backup_dir: /srv/zerg-backup
+model_provider: none
+office: true
+windows_landing: auto

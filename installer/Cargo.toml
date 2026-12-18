@@ -1,0 +1,18 @@
+[package]
+name = "zerg-installer"
+version = "0.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "Zerg's installer: a read-only preflight and a plan of what an install would change"
+
+[[bin]]
+name = "zerg"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }

@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! The plan: what an install would change on a machine, made from
+//! preflight's facts and the answers alone. It is a pure function of the
+//! two, so the same inputs give the same bytes; it reads no clock, no
+//! environment and no file. Nothing in it is a secret.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use crate::answers::{Answers, Landing, Provider};
+use crate::facts::{scrub, Facts, FACTS_VERSION};
+
+pub const PLAN_VERSION: u32 = 1;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+/// Below these the base tier does not run: refused. Memory is counted a
+/// little under the size on the box: a machine sold with 32 GB reports
+/// about 31 GiB once firmware and devices take their share.
+const MIN_MEMORY: u64 = 15 * GIB;
+const MIN_CPUS: u32 = 4;
+const MIN_DATA_DISK: u64 = 100 * GIB;
+/// Below these it runs but tight: a warning.
+const GOOD_MEMORY: u64 = 30 * GIB;
+const GOOD_CPUS: u32 = 8;
+const GOOD_DATA_DISK: u64 = 200 * GIB;
+
+/// The ports the base tier publishes on the machine: the entry only.
+pub const PUBLISHED_PORTS: [u16; 2] = [80, 443];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Plan {
+    pub version: u32,
+    pub tier: String,
+    pub target: Target,
+    /// No blocker was found: `apply` may go ahead once a person agrees.
+    pub ready: bool,
+    pub findings: Vec<Finding>,
+    pub changes: Changes,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Target {
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    /// Where the services run: `linux`, `wsl2` (Linux in WSL2, on Windows
+    /// or as found), or `hyperv` (a Linux virtual machine on Windows).
+    pub landing: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Finding {
+    pub level: Level,
+    pub check: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Blocker,
+    Warning,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Changes {
+    /// Software installed on the machine itself, outside the services.
+    pub packages: Vec<String>,
+    /// Directories made, with the service that owns each.
+    pub directories: Vec<String>,
+    pub services: Vec<Service>,
+    /// Ports opened in the machine's firewall.
+    pub firewall_open_tcp: Vec<u16>,
+    /// Whether a licence file was given. Its path and contents are not shown.
+    pub license: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Service {
+    pub name: String,
+    /// What it is made of. Components and versions are provisional until
+    /// the base tier's licence inventory settles them.
+    pub component: String,
+    pub data: Option<String>,
+}
+
+/// The base tier's services, before the answers drop any. Provisional: the
+/// manifest and the licence inventory replace this table.
+const BASE: [(&str, &str, bool); 11] = [
+    // (name, component, keeps data)
+    ("backup", "restic", false),
+    ("cache", "Valkey", true),
+    ("database", "PostgreSQL", true),
+    ("entry", "Caddy, step-ca", true),
+    ("gateway", "Higress", true),
+    ("login", "Keycloak", true),
+    ("metrics", "VictoriaMetrics, Grafana", true),
+    ("objects", "RustFS", true),
+    ("office", "ONLYOFFICE Docs", true),
+    ("search", "Meilisearch (community edition)", true),
+    ("wiki", "BookStack", true),
+];
+
+pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
+    if facts.version != FACTS_VERSION {
+        return Err(format!(
+            "facts: version {} is not {FACTS_VERSION}; run this installer's preflight again",
+            facts.version
+        ));
+    }
+    answers.check()?;
+
+    let mut findings = BTreeSet::new();
+    let mut add = |level, check: &str, message: String| {
+        findings.insert(Finding {
+            level,
+            check: check.into(),
+            message,
+        });
+    };
+
+    // Where Linux runs.
+    let landing = match landing(facts, answers.windows_landing) {
+        Ok(l) => l,
+        Err(why) => {
+            add(Level::Blocker, "landing", why);
+            "none".to_string()
+        }
+    };
+    if facts.os.family == "linux" && facts.os.wsl == Some(2) {
+        add(
+            Level::Warning,
+            "landing",
+            "this Linux runs in WSL2: the services stop when WSL2 does; a machine of its own, or a Hyper-V virtual machine, keeps them up".into(),
+        );
+    }
+    if landing == "wsl2" && facts.os.family == "windows" {
+        add(
+            Level::Warning,
+            "landing",
+            "WSL2 runs while a user is signed in; the services stop when they sign out".into(),
+        );
+    }
+
+    if !matches!(facts.os.arch.as_str(), "x86_64" | "aarch64") {
+        add(
+            Level::Blocker,
+            "arch",
+            format!("{} is not x86_64 or aarch64", facts.os.arch),
+        );
+    }
+
+    // Size. On Windows the services run in a Linux whose share is set at
+    // install, so the whole machine's numbers are an upper bound.
+    let mem = facts.memory.total_bytes;
+    if mem < MIN_MEMORY {
+        add(
+            Level::Blocker,
+            "memory",
+            format!("{} GiB; the base tier needs 16 GiB", mem / GIB),
+        );
+    } else if mem < GOOD_MEMORY {
+        add(
+            Level::Warning,
+            "memory",
+            format!("{} GiB; 32 GiB is recommended", mem / GIB),
+        );
+    }
+    let cpus = facts.cpu.logical;
+    if cpus < MIN_CPUS {
+        add(
+            Level::Blocker,
+            "cpu",
+            format!("{cpus} logical processors; the base tier needs 4"),
+        );
+    } else if cpus < GOOD_CPUS {
+        add(
+            Level::Warning,
+            "cpu",
+            format!("{cpus} logical processors; 8 are recommended"),
+        );
+    }
+    if facts.os.family == "linux" {
+        match disk_for(facts, &answers.data_dir) {
+            Some((mount, _, fs)) if matches!(fs.as_str(), "tmpfs" | "ramfs") => add(
+                Level::Blocker,
+                "disk",
+                format!(
+                    "{} is on {mount}, a {fs} in memory: its data would be lost at every restart",
+                    answers.data_dir
+                ),
+            ),
+            Some((mount, free, _)) if free < MIN_DATA_DISK => add(
+                Level::Blocker,
+                "disk",
+                format!(
+                    "{} GiB free on {mount} for {}; the base tier needs 100 GiB",
+                    free / GIB,
+                    answers.data_dir
+                ),
+            ),
+            Some((mount, free, _)) if free < GOOD_DATA_DISK => add(
+                Level::Warning,
+                "disk",
+                format!(
+                    "{} GiB free on {mount} for {}; 200 GiB is recommended",
+                    free / GIB,
+                    answers.data_dir
+                ),
+            ),
+            Some(_) => {}
+            None => add(
+                Level::Warning,
+                "disk",
+                format!("no file system found for {}", answers.data_dir),
+            ),
+        }
+        if let (Some((data, _, _)), Some((backup, _, _))) = (
+            disk_for(facts, &answers.data_dir),
+            disk_for(facts, &answers.backup_dir),
+        ) {
+            if data == backup {
+                add(
+                    Level::Warning,
+                    "backup",
+                    format!("backups go to the same file system as the data ({data}); a lost disk loses both"),
+                );
+            }
+        }
+    }
+
+    // Ports the entry needs.
+    for port in PUBLISHED_PORTS {
+        if facts.listening_tcp.contains(&port) {
+            add(
+                Level::Blocker,
+                "ports",
+                format!("TCP {port} is already in use; the entry needs it"),
+            );
+        }
+    }
+
+    // Containers. A Linux made for the install (a Hyper-V virtual machine,
+    // or WSL2 set up from Windows) has none yet, whatever Windows has.
+    let mut packages = Vec::new();
+    let fresh_linux = facts.os.family == "windows";
+    match (&facts.containers.runtime, facts.containers.denied) {
+        _ if fresh_linux => packages.push("container engine, in the new Linux, from the offline bundle".to_string()),
+        (None, _) => packages.push("container engine, from the offline bundle".to_string()),
+        (Some(r), true) => add(
+            Level::Note,
+            "containers",
+            format!("{r} is installed but this user may not use it; apply runs with administrator rights"),
+        ),
+        (Some(_), false) => {}
+    }
+
+    match facts.time.synchronized {
+        Some(true) => {}
+        Some(false) => add(
+            Level::Warning,
+            "time",
+            "the clock is not synchronised; logins and certificates need a right clock".into(),
+        ),
+        None => add(
+            Level::Note,
+            "time",
+            "whether the clock is synchronised could not be read".into(),
+        ),
+    }
+
+    if let Some(domain) = &facts.os.domain {
+        add(
+            Level::Note,
+            "directory",
+            format!("joined to {domain}; login can take its users later"),
+        );
+    }
+
+    let provider_endpoint = match answers.model_provider {
+        Provider::Kimi => Some("api.moonshot.cn:443"),
+        Provider::Minimax => Some("api.minimaxi.com:443"),
+        Provider::None => None,
+    };
+    if let Some(endpoint) = provider_endpoint {
+        match facts.network.egress.get(endpoint) {
+            Some(true) => {}
+            Some(false) => add(
+                Level::Warning,
+                "egress",
+                format!("{endpoint} could not be reached; the model gateway needs it"),
+            ),
+            None => add(
+                Level::Note,
+                "egress",
+                format!("{endpoint} was not tried at preflight"),
+            ),
+        }
+    }
+
+    if let Some(w) = &facts.windows {
+        if !w.antivirus.is_empty() {
+            add(
+                Level::Note,
+                "antivirus",
+                format!(
+                    "{} may hold the install's files for scanning",
+                    w.antivirus.join(", ")
+                ),
+            );
+        }
+    }
+
+    // Facts may come from anywhere; their messages are scrubbed again.
+    for (check, why) in &facts.unknown {
+        add(Level::Note, check, format!("not read: {}", scrub(why)));
+    }
+
+    // What the services are.
+    let mut services = Vec::new();
+    let mut directories = vec![answers.data_dir.clone(), answers.backup_dir.clone()];
+    for (name, component, keeps_data) in BASE {
+        if name == "office" && !answers.office {
+            continue;
+        }
+        if name == "gateway" && answers.model_provider == Provider::None {
+            continue;
+        }
+        let data = keeps_data.then(|| format!("{}/{name}", answers.data_dir.trim_end_matches('/')));
+        directories.extend(data.clone());
+        services.push(Service {
+            name: name.into(),
+            component: component.into(),
+            data,
+        });
+    }
+    directories.sort();
+    directories.dedup();
+
+    let findings: Vec<Finding> = findings.into_iter().collect();
+    Ok(Plan {
+        version: PLAN_VERSION,
+        tier: "base".into(),
+        target: Target {
+            hostname: facts.os.hostname.clone(),
+            os: format!("{} {}", facts.os.name, facts.os.version)
+                .trim()
+                .to_string(),
+            arch: facts.os.arch.clone(),
+            landing,
+        },
+        ready: !findings.iter().any(|f| f.level == Level::Blocker),
+        findings,
+        changes: Changes {
+            packages,
+            directories,
+            services,
+            firewall_open_tcp: PUBLISHED_PORTS.to_vec(),
+            license: answers.license_file.is_some(),
+        },
+    })
+}
+
+/// Where the services' Linux lives.
+///
+/// On Linux: the machine itself (or the WSL2 it is). On Windows, `auto`
+/// picks a Hyper-V virtual machine when the edition has Hyper-V and the
+/// machine can run it, because a virtual machine runs with no one signed
+/// in; WSL2 otherwise, as on Home editions, unless a policy forbids it.
+/// An explicit answer is taken only if the machine can do it.
+pub fn landing(facts: &Facts, wanted: Landing) -> Result<String, String> {
+    if facts.os.family == "linux" {
+        return match facts.os.wsl {
+            None => Ok("linux".into()),
+            Some(2) => Ok("wsl2".into()),
+            Some(_) => Err(
+                "this Linux runs in WSL1, which cannot run containers; convert it to WSL2".into(),
+            ),
+        };
+    }
+    let Some(w) = &facts.windows else {
+        return Err(format!(
+            "{} is not Linux or Windows, or Windows could not be read",
+            facts.os.family
+        ));
+    };
+    let home = w.edition.starts_with("Core");
+    let hyperv = !home && w.hyperv_capable;
+    let wsl2 = w.wsl_available && !w.wsl_blocked_by_policy && w.virtualization;
+    match wanted {
+        Landing::Hyperv if hyperv => Ok("hyperv".into()),
+        Landing::Hyperv => Err(format!(
+            "Hyper-V is not available: {}",
+            if home {
+                "a Home edition has none"
+            } else {
+                "the processor or firmware does not allow it"
+            }
+        )),
+        Landing::Wsl2 if wsl2 => Ok("wsl2".into()),
+        Landing::Wsl2 => Err(wsl2_missing(w)),
+        Landing::Auto if hyperv => Ok("hyperv".into()),
+        Landing::Auto if wsl2 => Ok("wsl2".into()),
+        Landing::Auto => Err(format!(
+            "neither Hyper-V nor WSL2 can run here: {}",
+            wsl2_missing(w)
+        )),
+    }
+}
+
+fn wsl2_missing(w: &crate::facts::Windows) -> String {
+    if !w.virtualization {
+        "the processor's virtualization is off in the firmware, which WSL2 needs".into()
+    } else if w.wsl_blocked_by_policy {
+        "a group policy turns WSL off".into()
+    } else {
+        "WSL2 is not installed".into()
+    }
+}
+
+/// The mount point holding `path`, and the space free there: the longest
+/// mount point that is `path` or a parent of it.
+fn disk_for(facts: &Facts, path: &str) -> Option<(String, u64, String)> {
+    facts
+        .disks
+        .iter()
+        .filter(|(mount, _)| {
+            let m = mount.trim_end_matches('/');
+            m.is_empty() || path == m || path.starts_with(&format!("{m}/"))
+        })
+        .max_by_key(|(mount, _)| mount.len())
+        .map(|(mount, d)| (mount.clone(), d.available_bytes, d.file_system.clone()))
+}
+
+impl Plan {
+    pub fn to_yaml(&self) -> String {
+        serde_norway::to_string(self).expect("plan serialises")
+    }
+
+    /// A summary for a person to read.
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        s += &format!(
+            "Plan for {} ({}, {}), services in: {}\n",
+            self.target.hostname, self.target.os, self.target.arch, self.target.landing
+        );
+        s += if self.ready {
+            "Ready: nothing blocks the install.\n"
+        } else {
+            "Not ready: blockers below.\n"
+        };
+        for f in &self.findings {
+            let tag = match f.level {
+                Level::Blocker => "BLOCKER",
+                Level::Warning => "warning",
+                Level::Note => "note",
+            };
+            s += &format!("  {tag:<7} {}: {}\n", f.check, f.message);
+        }
+        s += "Would install:\n";
+        for p in &self.changes.packages {
+            s += &format!("  {p}\n");
+        }
+        for svc in &self.changes.services {
+            s += &format!("  {:<9} {}\n", svc.name, svc.component);
+        }
+        s += &format!(
+            "Would open TCP {} and make {} directories.\n",
+            self.changes
+                .firewall_open_tcp
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.changes.directories.len()
+        );
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::facts::*;
+
+    fn linux() -> Facts {
+        let mut disks = BTreeMap::new();
+        disks.insert(
+            "/".to_string(),
+            Disk {
+                file_system: "ext4".into(),
+                total_bytes: 1000 * GIB,
+                available_bytes: 500 * GIB,
+            },
+        );
+        disks.insert(
+            "/backup".to_string(),
+            Disk {
+                file_system: "ext4".into(),
+                total_bytes: 1000 * GIB,
+                available_bytes: 900 * GIB,
+            },
+        );
+        Facts {
+            version: FACTS_VERSION,
+            os: Os {
+                family: "linux".into(),
+                name: "Debian".into(),
+                version: "13".into(),
+                kernel: "6.12".into(),
+                arch: "x86_64".into(),
+                hostname: "host".into(),
+                wsl: None,
+                domain: None,
+            },
+            cpu: Cpu {
+                model: "cpu".into(),
+                logical: 16,
+            },
+            memory: Memory {
+                total_bytes: 64 * GIB,
+                available_bytes: 60 * GIB,
+            },
+            disks,
+            gpus: Vec::new(),
+            listening_tcp: vec![22],
+            containers: Containers {
+                runtime: Some("docker".into()),
+                server_version: Some("27".into()),
+                denied: false,
+            },
+            network: Network {
+                nameservers: Vec::new(),
+                search_domains: Vec::new(),
+                proxy: BTreeMap::new(),
+                egress: BTreeMap::new(),
+            },
+            time: TimeSync {
+                synchronized: Some(true),
+                source: None,
+            },
+            windows: None,
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    fn answers() -> Answers {
+        Answers {
+            backup_dir: "/backup/zerg".into(),
+            ..Answers::default()
+        }
+    }
+
+    fn windows(edition: &str, virtualization: bool, wsl: bool) -> Facts {
+        let mut f = linux();
+        f.os.family = "windows".into();
+        f.windows = Some(crate::facts::Windows {
+            edition: edition.into(),
+            build: "26100.1".into(),
+            hyperv_capable: virtualization,
+            hypervisor_present: false,
+            virtualization,
+            wsl_available: wsl,
+            wsl_blocked_by_policy: false,
+            antivirus: Vec::new(),
+        });
+        f
+    }
+
+    #[test]
+    fn a_fit_linux_machine_is_ready() {
+        let p = plan(&linux(), &answers()).unwrap();
+        assert!(p.ready, "{:?}", p.findings);
+        assert_eq!(p.target.landing, "linux");
+        assert!(p.changes.packages.is_empty());
+    }
+
+    #[test]
+    fn the_same_inputs_give_the_same_bytes() {
+        let a = plan(&linux(), &answers()).unwrap().to_yaml();
+        let b = plan(&linux(), &answers()).unwrap().to_yaml();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_data_directory_in_memory_blocks() {
+        let mut f = linux();
+        f.disks.insert(
+            "/srv/zerg".into(),
+            Disk {
+                file_system: "tmpfs".into(),
+                total_bytes: 2 * GIB,
+                available_bytes: 2 * GIB,
+            },
+        );
+        let p = plan(&f, &answers()).unwrap();
+        assert!(!p.ready);
+        assert!(p
+            .findings
+            .iter()
+            .any(|x| x.check == "disk" && x.message.contains("tmpfs")));
+    }
+
+    #[test]
+    fn a_taken_entry_port_blocks() {
+        let mut f = linux();
+        f.listening_tcp.push(443);
+        assert!(!plan(&f, &answers()).unwrap().ready);
+    }
+
+    #[test]
+    fn wsl1_blocks() {
+        let mut f = linux();
+        f.os.wsl = Some(1);
+        assert!(!plan(&f, &answers()).unwrap().ready);
+    }
+
+    #[test]
+    fn windows_lands_by_edition_and_virtualization() {
+        assert_eq!(
+            landing(&windows("Professional", true, true), Landing::Auto).unwrap(),
+            "hyperv"
+        );
+        assert_eq!(
+            landing(&windows("Core", true, true), Landing::Auto).unwrap(),
+            "wsl2"
+        );
+        // Home with virtualization off: WSL answers, WSL2 still cannot run.
+        assert!(landing(&windows("Core", false, true), Landing::Auto).is_err());
+        assert!(landing(&windows("Core", true, true), Landing::Hyperv).is_err());
+    }
+
+    #[test]
+    fn a_new_linux_on_windows_gets_an_engine_whatever_windows_has() {
+        let p = plan(&windows("Professional", true, true), &answers()).unwrap();
+        assert!(p.changes.packages.iter().any(|x| x.contains("new Linux")));
+    }
+
+    #[test]
+    fn messages_in_the_facts_are_scrubbed_again() {
+        let mut f = linux();
+        f.unknown.insert(
+            "containers".into(),
+            "bad proxy http://u:s3cret@proxy:3128".into(),
+        );
+        let p = plan(&f, &answers()).unwrap();
+        assert!(!p.to_yaml().contains("s3cret"));
+        assert!(!p.summary().contains("s3cret"));
+    }
+
+    #[test]
+    fn the_licence_path_is_not_shown() {
+        let a = Answers {
+            license_file: Some("/home/me/secret-licence.lic".into()),
+            ..answers()
+        };
+        let p = plan(&linux(), &a).unwrap();
+        assert!(p.changes.license);
+        assert!(!p.to_yaml().contains("secret-licence"));
+    }
+}
