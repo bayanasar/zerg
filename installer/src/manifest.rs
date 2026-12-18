@@ -510,6 +510,22 @@ impl Manifest {
                 e.push(format!("more than one container has the role {role:?}"));
             }
         }
+        // What the others lean on is always there: a role is never in a
+        // service the answers may leave out.
+        for (s, c) in self.containers() {
+            if let (Some(role), Some(_)) = (c.role, s.when) {
+                e.push(format!(
+                    "{}: has the role {role:?}, but {} may be left out by the answers",
+                    c.name, s.name
+                ));
+            }
+            if c.role == Some(Role::ForwardAuth) && !c.ports.contains_key("http") {
+                e.push(format!(
+                    "{}: forward_auth needs a port named http for the entry to ask",
+                    c.name
+                ));
+            }
+        }
         match containers.get(self.helper.as_str()) {
             None => e.push(format!("helper {} is not a container", self.helper)),
             Some(s) if s.when.is_some() => e.push(format!(
@@ -1042,6 +1058,39 @@ mod tests {
         fails(
             |m| c(m, "keycloak").route.as_mut().unwrap().why = None,
             "says why",
+        );
+    }
+
+    #[test]
+    fn roles_are_in_services_always_kept() {
+        for (container, role) in [
+            ("keycloak", "Login"),
+            ("postgres", "Database"),
+            ("caddy", "Entry"),
+            ("oauth2-proxy", "ForwardAuth"),
+        ] {
+            fails(
+                |m| {
+                    let s = m
+                        .services
+                        .iter_mut()
+                        .find(|s| s.containers.iter().any(|c| c.name == container))
+                        .unwrap();
+                    s.when = Some(When::Office);
+                },
+                &format!("has the role {role}, but"),
+            );
+        }
+    }
+
+    #[test]
+    fn forward_auth_has_an_http_port() {
+        fails(
+            |m| {
+                let p = c(m, "oauth2-proxy").ports.remove("http").unwrap();
+                c(m, "oauth2-proxy").ports.insert("web".into(), p);
+            },
+            "forward_auth needs a port named http",
         );
     }
 

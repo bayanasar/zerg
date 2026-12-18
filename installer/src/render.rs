@@ -98,7 +98,7 @@ pub fn files(
             put(config_path(c, name), expand(text, &ctx)?, false);
         }
         match c.role {
-            Some(Role::Entry) => put(config_path(c, "Caddyfile"), caddyfile(m, a, c), false),
+            Some(Role::Entry) => put(config_path(c, "Caddyfile"), caddyfile(m, a, c)?, false),
             Some(Role::Login) => put(config_path(c, "realm.json"), realm(m, a), false),
             Some(Role::Database) => put(
                 config_path(c, "init-databases.sh"),
@@ -463,7 +463,10 @@ fn routes<'a>(
 
 // ------------------------------------------------------------- entry
 
-fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> String {
+/// The entry's configuration. A route behind forward_auth is never written
+/// without it: with no forward_auth container to ask, this fails rather
+/// than let everyone through.
+fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> Result<String, String> {
     let mut s = format!("# {HEADER}\n");
     // Each site names its issuer. A global `acme_ca` or `cert_issuer` is
     // not enough: Caddy still gives names under .internal, .local and the
@@ -489,6 +492,12 @@ fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> String {
             s += &format!("\tredir / {home}\n");
         }
         match (&r.login, &auth) {
+            (Login::ForwardAuth, None) => {
+                return Err(format!(
+                    "route {} is behind forward_auth, but no forward_auth container with an http port is running",
+                    r.host
+                ))
+            }
             (Login::ForwardAuth, Some(auth)) => {
                 s += &format!(
                     "\thandle /oauth2/* {{\n\
@@ -511,11 +520,11 @@ fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> String {
                      \t}}\n"
                 );
             }
-            _ => s += &format!("\treverse_proxy {upstream}\n"),
+            (Login::Oidc | Login::Own, _) => s += &format!("\treverse_proxy {upstream}\n"),
         }
         s += "}\n";
     }
-    s
+    Ok(s)
 }
 
 // ------------------------------------------------------------- login
@@ -875,15 +884,15 @@ mod tests {
         assert!(y.contains("onlyoffice"));
         assert!(y.contains("higress"));
         assert!(realm(&m, &a).contains("https://gateway.zerg.internal/oauth2/callback"));
-        assert!(
-            caddyfile(&m, &a, m.container("caddy").unwrap().1).contains("gateway.zerg.internal")
-        );
+        assert!(caddyfile(&m, &a, m.container("caddy").unwrap().1)
+            .unwrap()
+            .contains("gateway.zerg.internal"));
     }
 
     #[test]
     fn the_entry_takes_certificates_from_the_ca_for_every_name() {
         let m = manifest();
-        let c = caddyfile(&m, &Answers::default(), m.container("caddy").unwrap().1);
+        let c = caddyfile(&m, &Answers::default(), m.container("caddy").unwrap().1).unwrap();
         assert!(c.contains("\t\t\tdir https://step-ca:9000/acme/acme/directory\n"));
         assert!(c.contains("\t\t\ttrusted_roots /ca-certs/root_ca.crt\n"));
         // Office is in, the gateway is not, by default.
@@ -894,6 +903,38 @@ mod tests {
                 .count(),
             sites
         );
+    }
+
+    #[test]
+    fn a_forward_auth_route_without_forward_auth_fails_closed() {
+        // Past validation (which refuses both), the renderer still refuses.
+        let a = Answers::default();
+        for edit in [
+            |m: &mut Manifest| {
+                for s in &mut m.services {
+                    for c in &mut s.containers {
+                        if c.name == "oauth2-proxy" {
+                            c.ports.clear();
+                        }
+                    }
+                }
+            },
+            |m: &mut Manifest| {
+                for s in &mut m.services {
+                    s.containers.retain(|c| c.name != "oauth2-proxy");
+                }
+            },
+        ] {
+            let mut m = manifest();
+            edit(&mut m);
+            let entry = m.container("caddy").unwrap().1.clone();
+            let err = caddyfile(&m, &a, &entry).unwrap_err();
+            assert!(
+                err.contains("route objects is behind forward_auth"),
+                "{err}"
+            );
+            assert!(files(&m, &a, &BTreeMap::new()).is_err());
+        }
     }
 
     #[test]
