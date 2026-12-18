@@ -1,0 +1,51 @@
+# Third-party software
+
+The installer itself is BSD 3-Clause. The services it brings up are other
+projects' work, run from their own images, named in `stack/base.yaml`.
+None of them is modified. Passing their images on, as an offline install
+does, is distributing them, and each licence says what that asks.
+
+| Service | Component | Image | Licence |
+|---|---|---|---|
+| entry | Caddy | `docker.io/library/caddy` | Apache-2.0 |
+| entry | step-ca | `docker.io/smallstep/step-ca` | Apache-2.0 |
+| entry | oauth2-proxy | `quay.io/oauth2-proxy/oauth2-proxy` (`-alpine` build) | MIT |
+| login | Keycloak | `quay.io/keycloak/keycloak` | Apache-2.0 |
+| database | PostgreSQL | `docker.io/library/postgres` | PostgreSQL |
+| cache | Valkey | `docker.io/valkey/valkey` | BSD-3-Clause |
+| objects | RustFS | `docker.io/rustfs/rustfs` | Apache-2.0 |
+| wiki | BookStack | `lscr.io/linuxserver/bookstack` | MIT; the image's scripts GPL-3.0 |
+| wiki | MariaDB | `docker.io/library/mariadb` | GPL-2.0 |
+| office | ONLYOFFICE Docs, community edition | `docker.io/onlyoffice/documentserver` | AGPL-3.0, with additional terms |
+| gateway | Higress | `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/all-in-one` | Apache-2.0 |
+| search | Meilisearch, community edition | `docker.io/getmeili/meilisearch` | MIT (LMDB: OpenLDAP) |
+| metrics | VictoriaMetrics, single-node, open source | `docker.io/victoriametrics/victoria-metrics` | Apache-2.0 |
+| metrics | Grafana OSS | `docker.io/grafana/grafana` | AGPL-3.0 (some packages Apache-2.0) |
+| backup | restic | `docker.io/restic/restic` | BSD-2-Clause |
+
+What each asks when its image is passed on:
+
+- **Apache-2.0, MIT, BSD, PostgreSQL**: keep the licence and copyright
+  notices, which are in the images. The Apache-2.0 projects' names are
+  their owners' trademarks; "Caddy" is a registered trademark, so it is
+  not used to name anything of ours. oauth2-proxy's LICENSE file holds the
+  MIT licence text without a copyright line; credit goes to the
+  oauth2-proxy authors.
+- **AGPL-3.0 (ONLYOFFICE Docs, Grafana), GPL-2.0 (MariaDB), GPL-3.0
+  (LinuxServer.io's scripts in the BookStack image)**: every release that
+  carries these images also carries, or says where to get, the matching
+  source of the exact versions it ships. Offline bundles carry the source
+  archives themselves. Neither ONLYOFFICE's nor Grafana's licence grants
+  their trademarks.
+- **ONLYOFFICE Docs**: 10.0 or later only. Before 10.0 the community
+  edition stops at 20 open documents; 10.0 removed that limit.
+- **Meilisearch**: the community edition only. The project also publishes
+  an enterprise edition (`getmeili/meilisearch-enterprise`, BUSL-1.1) that
+  needs a commercial licence in production; the installer refuses any
+  image or tag with "enterprise" in its name.
+- **VictoriaMetrics**: the open-source build only; the same repository
+  holds `-enterprise` tags, which are refused the same way.
+- **BookStack** publishes no image of its own; its documentation lists
+  LinuxServer.io's, which is used here.
+- **Higress** publishes its images on its own registry, on Alibaba Cloud;
+  it has mirrors for North America and South-East Asia under the same path.
