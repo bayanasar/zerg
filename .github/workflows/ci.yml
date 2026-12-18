@@ -1,3 +1,5 @@
+# On GitHub. The forge runs .forgejo/workflows/ci.yml instead, the same
+# steps on its own runner: keep the two in step.
 name: CI
 
 on:

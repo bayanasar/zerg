@@ -1,3 +1,6 @@
+# On the forge, which reads this directory and then ignores
+# .github/workflows. The same steps as .github/workflows/ci.yml, on the
+# forge's runner: keep the two in step.
 name: CI
 
 on:
@@ -8,6 +11,9 @@ on:
 jobs:
   rust:
     runs-on: linux-docker
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
