@@ -333,9 +333,16 @@ impl Service {
 
     /// Whether it keeps data of its own under `<data_dir>/<name>`.
     pub fn keeps_data(&self) -> bool {
-        self.containers
-            .iter()
-            .any(|c| c.mounts.iter().any(|m| m.data.is_some()))
+        self.containers.iter().any(|c| {
+            c.mounts
+                .iter()
+                .any(|m| m.data.is_some() && m.service.is_none())
+        })
+    }
+
+    /// Whether the answers can drop `other` while keeping this one.
+    fn may_outlive(&self, other: &Service) -> bool {
+        other.when.is_some() && other.when != self.when
     }
 }
 
@@ -583,7 +590,7 @@ impl Manifest {
                 match containers.get(d.as_str()) {
                     None => e.push(at(format!("depends on {d}, which is not a container"))),
                     Some(_) if d == &c.name => e.push(at("depends on itself".into())),
-                    Some(ds) if ds.when.is_some() && ds.name != s.name => e.push(at(format!(
+                    Some(ds) if s.may_outlive(ds) => e.push(at(format!(
                         "depends on {d}, in {}, which the answers may leave out",
                         ds.name
                     ))),
@@ -652,7 +659,7 @@ impl Manifest {
                         None => e.push(at(format!(
                             "mounts data of {other}, which is not a service"
                         ))),
-                        Some(o) if o.when.is_some() && s.when.is_none() => e.push(at(format!(
+                        Some(o) if s.may_outlive(o) => e.push(at(format!(
                             "mounts data of {other}, which the answers may leave out"
                         ))),
                         Some(_) => {}
@@ -767,6 +774,9 @@ impl Manifest {
                 (Kind::Job, None) => {}
             }
         }
+        if let Some(cycle) = self.dependency_cycle() {
+            e.push(format!("depends_on goes round: {}", cycle.join(" -> ")));
+        }
         for s in &self.secrets {
             if !used.contains(s.name.as_str()) {
                 e.push(format!("secret {} is never used", s.name));
@@ -788,6 +798,54 @@ impl Manifest {
         } else {
             Err(format!("manifest:\n  {}", e.join("\n  ")))
         }
+    }
+}
+
+impl Manifest {
+    /// A ring in the containers' `depends_on`, if there is one: nothing in
+    /// it could ever start.
+    fn dependency_cycle(&self) -> Option<Vec<String>> {
+        let deps: BTreeMap<&str, &[String]> = self
+            .containers()
+            .map(|(_, c)| (c.name.as_str(), c.depends_on.as_slice()))
+            .collect();
+        // 0 not seen, 1 on the current path, 2 done.
+        let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+        let mut path: Vec<&str> = Vec::new();
+        fn visit<'a>(
+            n: &'a str,
+            deps: &BTreeMap<&'a str, &'a [String]>,
+            state: &mut BTreeMap<&'a str, u8>,
+            path: &mut Vec<&'a str>,
+        ) -> Option<Vec<String>> {
+            match state.get(n) {
+                Some(2) => return None,
+                Some(1) => {
+                    let from = path.iter().position(|p| *p == n).unwrap_or(0);
+                    let mut ring: Vec<String> =
+                        path[from..].iter().map(|p| p.to_string()).collect();
+                    ring.push(n.to_string());
+                    return Some(ring);
+                }
+                _ => {}
+            }
+            state.insert(n, 1);
+            path.push(n);
+            for d in deps.get(n).copied().unwrap_or_default() {
+                if deps.contains_key(d.as_str()) {
+                    if let Some(ring) = visit(d, deps, state, path) {
+                        return Some(ring);
+                    }
+                }
+            }
+            path.pop();
+            state.insert(n, 2);
+            None
+        }
+        let names: Vec<&str> = deps.keys().copied().collect();
+        names
+            .into_iter()
+            .find_map(|n| visit(n, &deps, &mut state, &mut path))
     }
 }
 
@@ -1051,6 +1109,58 @@ mod tests {
             |m| c(m, "bookstack").mounts[2].service = Some("nowhere".into()),
             "which is not a service",
         );
+    }
+
+    #[test]
+    fn a_mount_never_outlives_the_data_it_reads() {
+        // Both optional, on different answers: the gateway may stay while
+        // office goes.
+        fails(
+            |m| {
+                let gw = c(m, "higress");
+                gw.mounts.push(Mount {
+                    at: "/docs".into(),
+                    read_only: true,
+                    data: Some("files".into()),
+                    file: None,
+                    root: None,
+                    owner: None,
+                    service: Some("office".into()),
+                });
+            },
+            "mounts data of office, which the answers may leave out",
+        );
+    }
+
+    #[test]
+    fn data_read_from_another_service_is_not_its_own() {
+        let m = base();
+        let wiki = m.services.iter().find(|s| s.name == "wiki").unwrap();
+        assert!(wiki.keeps_data());
+        let mut only_borrowed = wiki.clone();
+        for c in &mut only_borrowed.containers {
+            c.mounts.retain(|mt| mt.service.is_some());
+        }
+        assert!(only_borrowed
+            .containers
+            .iter()
+            .any(|c| !c.mounts.is_empty()));
+        assert!(!only_borrowed.keeps_data());
+    }
+
+    #[test]
+    fn dependency_rings_are_refused() {
+        fails(
+            |m| c(m, "postgres").depends_on.push("grafana".into()),
+            "depends_on goes round: postgres -> grafana -> postgres",
+        );
+        fails(
+            |m| {
+                c(m, "valkey").depends_on.push("caddy".into());
+            },
+            "depends_on goes round",
+        );
+        assert_eq!(base().dependency_cycle(), None);
     }
 
     #[test]
