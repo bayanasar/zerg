@@ -215,7 +215,11 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             None => add(
                 Level::Warning,
                 "disk",
-                format!("no file system found for {}", answers.data_dir),
+                format!(
+                    "the free space for {} could not be read: no file system preflight \
+                     counts holds it (a container's overlay root is not counted)",
+                    answers.data_dir
+                ),
             ),
         }
         if let (Some((data, _, _)), Some((backup, _, _))) = (
@@ -265,6 +269,8 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             "time",
             "the clock is not synchronised; logins and certificates need a right clock".into(),
         ),
+        // Said once: if preflight said why, that is the note.
+        None if facts.unknown.contains_key("time") => {}
         None => add(
             Level::Note,
             "time",
@@ -651,6 +657,22 @@ mod tests {
         let p = plan(&f, &answers()).unwrap();
         assert!(!p.to_yaml().contains("s3cret"));
         assert!(!p.summary().contains("s3cret"));
+    }
+
+    #[test]
+    fn a_clock_not_read_is_noted_once() {
+        let mut f = linux();
+        f.time.synchronized = None;
+        let p = plan(&f, &answers()).unwrap();
+        assert_eq!(p.findings.iter().filter(|x| x.check == "time").count(), 1);
+        f.unknown.insert(
+            "time".into(),
+            "neither timedatectl nor chronyc answered".into(),
+        );
+        let p = plan(&f, &answers()).unwrap();
+        let time: Vec<_> = p.findings.iter().filter(|x| x.check == "time").collect();
+        assert_eq!(time.len(), 1);
+        assert!(time[0].message.contains("timedatectl"));
     }
 
     #[test]
