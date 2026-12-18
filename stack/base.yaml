@@ -1,0 +1,515 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# The base tier: every service an install of the open edition runs, in
+# Zerg's own format. `zerg render` turns it into a Docker Compose project;
+# a later renderer turns the same file into a Helm chart. `zerg plan` reads
+# the service list from here too, so the two cannot disagree.
+#
+# A service is what a person names (the wiki); a container is one process
+# of it (BookStack, and the MariaDB it keeps its pages in). Every container
+# sits on one internal network; only the entry publishes ports, and only
+# containers marked `egress` can reach outside the machine.
+#
+# Placeholders, filled from the answers when rendered:
+#   {{domain}}          the portal domain
+#   {{url:NAME}}        the public URL of route NAME, e.g. https://wiki.<domain>
+#   {{issuer}}          the login realm's issuer, as browsers see it
+#   {{realm_internal}}  the same realm, as other containers reach it, over HTTP
+#   {{realm_via_entry}} the same realm, reached through the entry over TLS,
+#                       for clients that take nothing else
+#
+# Images are the upstream's own (see THIRD-PARTY.md for each licence and
+# what passing an image on asks of us), pinned to an exact tag. `digest`
+# is filled in when the images are mirrored for an offline install.
+
+version: 1
+tier: base
+realm: zerg
+# The image the renderer uses for jobs it makes itself (setting the owner
+# of data directories). It needs sh, mkdir and chown.
+helper: caddy
+
+secrets:
+  - { name: step-ca-password, format: alnum, length: 32 }
+  - { name: entry-cookie-secret, format: alnum, length: 32 }
+  - { name: entry-oidc-secret, format: alnum, length: 32 }
+  - { name: keycloak-admin-password, format: alnum, length: 24 }
+  - { name: keycloak-db-password, format: alnum, length: 32 }
+  - { name: postgres-password, format: alnum, length: 32 }
+  - { name: valkey-password, format: alnum, length: 32 }
+  - { name: rustfs-access-key, format: alnum, length: 20 }
+  - { name: rustfs-secret-key, format: alnum, length: 40 }
+  - { name: wiki-app-key, format: laravel-key }
+  - { name: wiki-db-password, format: alnum, length: 32 }
+  - { name: wiki-db-root-password, format: alnum, length: 32 }
+  - { name: wiki-oidc-secret, format: alnum, length: 32 }
+  - { name: office-jwt-secret, format: alnum, length: 32 }
+  - { name: search-master-key, format: alnum, length: 32 }
+  - { name: grafana-admin-password, format: alnum, length: 24 }
+  - { name: grafana-db-password, format: alnum, length: 32 }
+  - { name: metrics-oidc-secret, format: alnum, length: 32 }
+  - { name: restic-password, format: alnum, length: 32 }
+
+services:
+  # ----------------------------------------------------------------- entry
+  - name: entry
+    component: Caddy, step-ca, oauth2-proxy
+    containers:
+      - name: caddy
+        role: entry
+        image: docker.io/library/caddy
+        tag: "2.11.9"
+        digest: null
+        licence: Apache-2.0
+        ports: { http: 80, https: 443 }
+        publish: [http, https]
+        # Certificates come from step-ca over ACME; Caddy trusts its root.
+        # It sees step-ca's public certificates only, not its keys.
+        tls:
+          acme_ca: https://step-ca:9000/acme/acme/directory
+          acme_ca_root: /ca-certs/root_ca.crt
+        mounts:
+          - { file: Caddyfile, at: /etc/caddy/Caddyfile }
+          - { data: caddy, at: /data }
+          - { data: ca/certs, at: /ca-certs, read_only: true }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:2019/config/"]
+        depends_on: [step-ca, oauth2-proxy]
+
+      - name: step-ca
+        image: docker.io/smallstep/step-ca
+        tag: "0.31.0"
+        digest: null
+        licence: Apache-2.0
+        ports: { acme: 9000 }
+        env:
+          DOCKER_STEPCA_INIT_NAME: Zerg
+          DOCKER_STEPCA_INIT_DNS_NAMES: step-ca,localhost
+          DOCKER_STEPCA_INIT_ACME: "true"
+        secret_env:
+          DOCKER_STEPCA_INIT_PASSWORD: step-ca-password
+        mounts:
+          - { data: ca, at: /home/step, owner: "1000:1000" }
+        health:
+          test: [sh, -c, "step ca health --ca-url https://localhost:9000 --root /home/step/certs/root_ca.crt | grep -q '^ok'"]
+
+      # Caddy's forward_auth asks this, for every route marked forward_auth,
+      # whether the browser has a session; if not, it sends it to login.
+      - name: oauth2-proxy
+        role: forward_auth
+        image: quay.io/oauth2-proxy/oauth2-proxy
+        # The -alpine build: the default one has no shell for a health check.
+        tag: v7.15.6-alpine
+        digest: null
+        licence: MIT
+        ports: { http: 4180 }
+        env:
+          OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+          OAUTH2_PROXY_PROVIDER: oidc
+          OAUTH2_PROXY_PROVIDER_DISPLAY_NAME: Zerg
+          OAUTH2_PROXY_CLIENT_ID: entry
+          OAUTH2_PROXY_OIDC_ISSUER_URL: "{{issuer}}"
+          # The browser goes to the public login; tokens and keys are
+          # fetched on the internal network.
+          OAUTH2_PROXY_SKIP_OIDC_DISCOVERY: "true"
+          OAUTH2_PROXY_LOGIN_URL: "{{issuer}}/protocol/openid-connect/auth"
+          OAUTH2_PROXY_REDEEM_URL: "{{realm_internal}}/protocol/openid-connect/token"
+          OAUTH2_PROXY_OIDC_JWKS_URL: "{{realm_internal}}/protocol/openid-connect/certs"
+          OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+          OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+          OAUTH2_PROXY_COOKIE_DOMAINS: ".{{domain}}"
+          OAUTH2_PROXY_WHITELIST_DOMAINS: ".{{domain}}:*"
+          OAUTH2_PROXY_COOKIE_SECURE: "true"
+          OAUTH2_PROXY_REVERSE_PROXY: "true"
+          OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+          OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+          OAUTH2_PROXY_SESSION_STORE_TYPE: redis
+          OAUTH2_PROXY_REDIS_CONNECTION_URL: redis://valkey:6379
+        secret_env:
+          OAUTH2_PROXY_CLIENT_SECRET: entry-oidc-secret
+          OAUTH2_PROXY_COOKIE_SECRET: entry-cookie-secret
+          OAUTH2_PROXY_REDIS_PASSWORD: valkey-password
+        oidc: { client: entry, secret: entry-oidc-secret, callback: /oauth2/callback }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:4180/ping"]
+        depends_on: [valkey]
+
+  # ----------------------------------------------------------------- login
+  - name: login
+    component: Keycloak
+    containers:
+      - name: keycloak
+        role: login
+        image: quay.io/keycloak/keycloak
+        tag: "26.8.3"
+        digest: null
+        licence: Apache-2.0
+        ports: { http: 8080, management: 9000 }
+        command: [start, --import-realm]
+        env:
+          KC_HOSTNAME: "{{url:login}}"
+          KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+          KC_HTTP_ENABLED: "true"
+          KC_PROXY_HEADERS: xforwarded
+          KC_HEALTH_ENABLED: "true"
+          KC_DB: postgres
+          KC_DB_URL_HOST: postgres
+          KC_DB_URL_DATABASE: keycloak
+          KC_DB_USERNAME: keycloak
+          KC_BOOTSTRAP_ADMIN_USERNAME: admin
+        secret_env:
+          KC_DB_PASSWORD: keycloak-db-password
+          KC_BOOTSTRAP_ADMIN_PASSWORD: keycloak-admin-password
+        database: { name: keycloak, password: keycloak-db-password }
+        mounts:
+          - { file: realm.json, at: /opt/keycloak/data/import/realm.json }
+        # Keycloak is the login: people sign in to it directly.
+        route: { host: login, port: http, login: own, why: "the realm's own login page" }
+        health:
+          # The image has bash but no HTTP client. Ready answers 200; the
+          # body says UP for parts even while the whole is still down.
+          test: [bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+          start_period: 120s
+        depends_on: [postgres]
+
+  # -------------------------------------------------------------- database
+  - name: database
+    component: PostgreSQL
+    containers:
+      - name: postgres
+        role: database
+        image: docker.io/library/postgres
+        # 18.x rather than 19.0: a major release a month old is not a base.
+        tag: "18.7-alpine"
+        digest: null
+        licence: PostgreSQL
+        ports: { postgres: 5432 }
+        secret_env:
+          POSTGRES_PASSWORD: postgres-password
+        mounts:
+          - { data: pg, at: /var/lib/postgresql }
+          - { file: init-databases.sh, at: /docker-entrypoint-initdb.d/10-databases.sh }
+        health:
+          # Over TCP: while first set up, PostgreSQL answers on its socket only.
+          test: [pg_isready, -h, 127.0.0.1, -U, postgres]
+
+  # ----------------------------------------------------------------- cache
+  - name: cache
+    component: Valkey
+    containers:
+      - name: valkey
+        image: docker.io/valkey/valkey
+        tag: "9.2.2-alpine"
+        digest: null
+        licence: BSD-3-Clause
+        ports: { valkey: 6379 }
+        # Through the image's entrypoint, so it drops root as usual.
+        entrypoint: [sh, -c]
+        command: ["exec docker-entrypoint.sh valkey-server --requirepass \"$VALKEY_PASSWORD\" --appendonly yes --dir /data"]
+        secret_env:
+          VALKEY_PASSWORD: valkey-password
+        mounts:
+          - { data: valkey, at: /data }
+        health:
+          test: [sh, -c, "REDISCLI_AUTH=\"$VALKEY_PASSWORD\" valkey-cli ping | grep -q PONG"]
+
+  # --------------------------------------------------------------- objects
+  - name: objects
+    component: RustFS
+    containers:
+      - name: rustfs
+        image: docker.io/rustfs/rustfs
+        tag: "1.0.7"
+        digest: null
+        licence: Apache-2.0
+        ports: { s3: 9000, console: 9001 }
+        env:
+          RUSTFS_VOLUMES: /data
+          RUSTFS_ADDRESS: ":9000"
+          RUSTFS_CONSOLE_ENABLE: "true"
+          RUSTFS_CONSOLE_ADDRESS: ":9001"
+        secret_env:
+          RUSTFS_ACCESS_KEY: rustfs-access-key
+          RUSTFS_SECRET_KEY: rustfs-secret-key
+        mounts:
+          - { data: rustfs, at: /data, owner: "10001:10001" }
+        # The S3 API stays internal; the console is reached behind login.
+        route: { host: objects, port: console, login: forward_auth, home: /rustfs/console/ }
+        health:
+          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:9000/health"]
+
+  # ------------------------------------------------------------------ wiki
+  # BookStack does not run on PostgreSQL, so it keeps its own MariaDB.
+  - name: wiki
+    component: BookStack, MariaDB
+    note: >-
+      BookStack has no official image; this is LinuxServer.io's, which its
+      documentation lists. The image's own scripts are GPL-3.0.
+    containers:
+      - name: bookstack
+        image: lscr.io/linuxserver/bookstack
+        tag: v26.12.1-ls306
+        digest: null
+        licence: MIT
+        ports: { http: 80 }
+        env:
+          APP_URL: "{{url:wiki}}"
+          DB_HOST: mariadb
+          DB_PORT: "3306"
+          DB_DATABASE: bookstack
+          DB_USERNAME: bookstack
+          AUTH_METHOD: oidc
+          # No avatars from gravatar.com: the wiki has no way out.
+          AVATAR_URL: "false"
+          AUTH_AUTO_INITIATE: "true"
+          OIDC_NAME: Zerg
+          OIDC_DISPLAY_NAME_CLAIMS: name
+          OIDC_CLIENT_ID: wiki
+          OIDC_ISSUER: "{{issuer}}"
+          # Endpoints given, not discovered: the browser uses the public
+          # login; BookStack redeems codes inside, through the entry (it
+          # takes only https), trusting the install's CA.
+          OIDC_ISSUER_DISCOVER: "false"
+          OIDC_AUTH_ENDPOINT: "{{issuer}}/protocol/openid-connect/auth"
+          OIDC_TOKEN_ENDPOINT: "{{realm_via_entry}}/protocol/openid-connect/token"
+          OIDC_END_SESSION_ENDPOINT: "{{issuer}}/protocol/openid-connect/logout"
+          OIDC_PUBLIC_KEY: file:///login-key/login.pem
+        secret_env:
+          APP_KEY: wiki-app-key
+          DB_PASSWORD: wiki-db-password
+          OIDC_CLIENT_SECRET: wiki-oidc-secret
+        oidc: { client: wiki, secret: wiki-oidc-secret, callback: /oidc/callback }
+        # PHP checks TLS against the system's bundle: the install's CA is
+        # added to it, then the image's own init runs as usual.
+        entrypoint: [sh, -c]
+        command:
+          - |
+            bundle=/etc/ssl/certs/ca-certificates.crt
+            grep -q "$(sed -n 2p /zerg-ca/root_ca.crt)" "$bundle" || cat /zerg-ca/root_ca.crt >> "$bundle"
+            exec /init
+        mounts:
+          - { data: bookstack, at: /config }
+          - { data: login-key, at: /login-key, read_only: true }
+          - { data: ca/certs, service: entry, at: /zerg-ca, read_only: true }
+        route: { host: wiki, port: http, login: oidc }
+        health:
+          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1/status"]
+          start_period: 120s
+        depends_on: [mariadb, wiki-login-key, caddy]
+
+      # BookStack checks login's signatures against a key file. This job
+      # copies the realm's public key there once login is up.
+      - name: wiki-login-key
+        kind: job
+        image: docker.io/library/caddy
+        tag: "2.11.9"
+        digest: null
+        licence: Apache-2.0
+        entrypoint: [sh, -c]
+        command:
+          - |
+            set -eu
+            wget -q -O /tmp/realm.json "{{realm_internal}}"
+            key=$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' /tmp/realm.json)
+            test -n "$key"
+            { echo '-----BEGIN PUBLIC KEY-----'; echo "$key" | fold -w 64; echo '-----END PUBLIC KEY-----'; } > /login-key/login.pem.new
+            mv /login-key/login.pem.new /login-key/login.pem
+        mounts:
+          - { data: login-key, at: /login-key }
+        depends_on: [keycloak]
+
+      - name: mariadb
+        image: docker.io/library/mariadb
+        tag: "11.8.10"
+        digest: null
+        licence: GPL-2.0-only
+        ports: { mysql: 3306 }
+        env:
+          MARIADB_DATABASE: bookstack
+          MARIADB_USER: bookstack
+        secret_env:
+          MARIADB_PASSWORD: wiki-db-password
+          MARIADB_ROOT_PASSWORD: wiki-db-root-password
+        mounts:
+          - { data: mariadb, at: /var/lib/mysql }
+        health:
+          test: [healthcheck.sh, --connect, --innodb_initialized]
+
+  # ---------------------------------------------------------------- office
+  - name: office
+    component: ONLYOFFICE Docs (community edition)
+    when: office
+    note: >-
+      AGPL-3.0: each release ships the matching source. 10.0 or later only:
+      before 10.0 the community edition stops at 20 open documents.
+    containers:
+      - name: onlyoffice
+        image: docker.io/onlyoffice/documentserver
+        tag: "10.0.0"
+        digest: null
+        licence: AGPL-3.0-only
+        ports: { http: 80 }
+        env:
+          JWT_ENABLED: "true"
+        secret_env:
+          JWT_SECRET: office-jwt-secret
+        mounts:
+          - { data: files, at: /var/www/onlyoffice/Data }
+          - { data: lib, at: /var/lib/onlyoffice }
+          - { data: log, at: /var/log/onlyoffice }
+        # Editors are opened by the apps that hold the documents, which
+        # sign each request with the JWT secret; no person logs in here.
+        route: { host: office, port: http, login: own, why: "requests signed with the JWT secret" }
+        health:
+          test: [sh, -c, "[ \"$(curl -fs http://127.0.0.1/healthcheck)\" = true ]"]
+          start_period: 120s
+
+  # --------------------------------------------------------------- gateway
+  - name: gateway
+    component: Higress
+    when: model_provider
+    containers:
+      - name: higress
+        # The project's own registry; North American and South-East Asian
+        # mirrors exist under the same path.
+        image: higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/all-in-one
+        tag: "2.2.8"
+        digest: null
+        licence: Apache-2.0
+        ports: { console: 8001, http: 8080 }
+        egress: true
+        mounts:
+          - { data: higress, at: /data }
+        # The model API (port 8080) stays internal, for the other services;
+        # the console is reached behind login.
+        route: { host: gateway, port: console, login: forward_auth }
+        health:
+          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:8001/"]
+          start_period: 120s
+
+  # ---------------------------------------------------------------- search
+  - name: search
+    component: Meilisearch (community edition)
+    note: >-
+      The community edition only (getmeili/meilisearch, MIT); never the
+      -enterprise image, which needs a commercial licence in production.
+    containers:
+      - name: meilisearch
+        image: docker.io/getmeili/meilisearch
+        tag: v1.60.2
+        digest: null
+        licence: MIT
+        ports: { http: 7700 }
+        command: [/bin/meilisearch, --no-analytics]
+        env:
+          MEILI_ENV: production
+          MEILI_NO_ANALYTICS: "true"
+          MEILI_DB_PATH: /meili_data/data.ms
+        secret_env:
+          MEILI_MASTER_KEY: search-master-key
+        mounts:
+          - { data: meili, at: /meili_data }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:7700/health"]
+
+  # --------------------------------------------------------------- metrics
+  - name: metrics
+    component: VictoriaMetrics, Grafana
+    containers:
+      - name: victoriametrics
+        image: docker.io/victoriametrics/victoria-metrics
+        tag: v1.158.0
+        digest: null
+        licence: Apache-2.0
+        ports: { http: 8428 }
+        command:
+          - -storageDataPath=/storage
+          - -retentionPeriod=12
+          - -selfScrapeInterval=30s
+        mounts:
+          - { data: victoria, at: /storage }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:8428/health"]
+
+      - name: grafana
+        image: docker.io/grafana/grafana
+        tag: "13.4.0"
+        digest: null
+        licence: AGPL-3.0-only
+        ports: { http: 3000 }
+        env:
+          GF_SERVER_ROOT_URL: "{{url:metrics}}"
+          GF_DATABASE_TYPE: postgres
+          GF_DATABASE_HOST: postgres:5432
+          GF_DATABASE_NAME: grafana
+          GF_DATABASE_USER: grafana
+          GF_ANALYTICS_REPORTING_ENABLED: "false"
+          GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+          GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+          GF_PLUGINS_PREINSTALL_DISABLED: "true"
+          GF_AUTH_OAUTH_AUTO_LOGIN: "true"
+          GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+          GF_AUTH_GENERIC_OAUTH_NAME: Zerg
+          GF_AUTH_GENERIC_OAUTH_CLIENT_ID: metrics
+          GF_AUTH_GENERIC_OAUTH_SCOPES: openid email profile
+          GF_AUTH_GENERIC_OAUTH_USE_PKCE: "true"
+          GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+          GF_AUTH_GENERIC_OAUTH_AUTH_URL: "{{issuer}}/protocol/openid-connect/auth"
+          GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "{{realm_internal}}/protocol/openid-connect/token"
+          GF_AUTH_GENERIC_OAUTH_API_URL: "{{realm_internal}}/protocol/openid-connect/userinfo"
+          GF_AUTH_SIGNOUT_REDIRECT_URL: "{{issuer}}/protocol/openid-connect/logout"
+        secret_env:
+          GF_SECURITY_ADMIN_PASSWORD: grafana-admin-password
+          GF_DATABASE_PASSWORD: grafana-db-password
+          GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: metrics-oidc-secret
+        database: { name: grafana, password: grafana-db-password }
+        oidc: { client: metrics, secret: metrics-oidc-secret, callback: /login/generic_oauth }
+        files:
+          datasources.yaml: |
+            apiVersion: 1
+            datasources:
+              - name: VictoriaMetrics
+                type: prometheus
+                access: proxy
+                url: http://victoriametrics:8428
+                isDefault: true
+        mounts:
+          - { data: grafana, at: /var/lib/grafana, owner: "472:0" }
+          - { file: datasources.yaml, at: /etc/grafana/provisioning/datasources/zerg.yaml }
+        route: { host: metrics, port: http, login: oidc }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:3000/api/health"]
+          start_period: 60s
+        depends_on: [postgres, victoriametrics]
+
+  # ---------------------------------------------------------------- backup
+  - name: backup
+    component: restic
+    containers:
+      # Once a day, every service's data directory into a restic
+      # repository in the backup directory.
+      - name: restic
+        image: docker.io/restic/restic
+        tag: "0.20.0"
+        digest: null
+        licence: BSD-2-Clause
+        entrypoint: [sh, -c]
+        command:
+          - |
+            set -eu
+            restic cat config >/dev/null 2>&1 || restic init
+            while :; do
+              restic backup --host zerg /data || echo "backup failed" >&2
+              restic forget --host zerg --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune || echo "forget failed" >&2
+              sleep 86400
+            done
+        env:
+          RESTIC_REPOSITORY: /backup/restic
+        secret_env:
+          RESTIC_PASSWORD: restic-password
+        mounts:
+          - { root: data, at: /data, read_only: true }
+          - { root: backup, at: /backup }
+        health:
+          test: [restic, cat, config]
+          start_period: 60s

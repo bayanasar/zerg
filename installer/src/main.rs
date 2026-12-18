@@ -8,6 +8,7 @@
 
 mod answers;
 mod facts;
+mod manifest;
 mod plan;
 mod probe;
 

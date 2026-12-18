@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::answers::{Answers, Landing, Provider};
 use crate::facts::{scrub, Facts, FACTS_VERSION};
+use crate::manifest::Manifest;
 
 pub const PLAN_VERSION: u32 = 1;
 
@@ -25,9 +26,6 @@ const MIN_DATA_DISK: u64 = 100 * GIB;
 const GOOD_MEMORY: u64 = 30 * GIB;
 const GOOD_CPUS: u32 = 8;
 const GOOD_DATA_DISK: u64 = 200 * GIB;
-
-/// The ports the base tier publishes on the machine: the entry only.
-pub const PUBLISHED_PORTS: [u16; 2] = [80, 443];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Plan {
@@ -72,7 +70,8 @@ pub struct Changes {
     /// Directories made, with the service that owns each.
     pub directories: Vec<String>,
     pub services: Vec<Service>,
-    /// Ports opened in the machine's firewall.
+    /// Ports opened in the machine's firewall: the entry's, unless it
+    /// listens on a loopback address only.
     pub firewall_open_tcp: Vec<u16>,
     /// Whether a licence file was given. Its path and contents are not shown.
     pub license: bool,
@@ -81,28 +80,10 @@ pub struct Changes {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Service {
     pub name: String,
-    /// What it is made of. Components and versions are provisional until
-    /// the base tier's licence inventory settles them.
+    /// What it is made of, as the manifest says.
     pub component: String,
     pub data: Option<String>,
 }
-
-/// The base tier's services, before the answers drop any. Provisional: the
-/// manifest and the licence inventory replace this table.
-const BASE: [(&str, &str, bool); 11] = [
-    // (name, component, keeps data)
-    ("backup", "restic", false),
-    ("cache", "Valkey", true),
-    ("database", "PostgreSQL", true),
-    ("entry", "Caddy, step-ca", true),
-    ("gateway", "Higress", true),
-    ("login", "Keycloak", true),
-    ("metrics", "VictoriaMetrics, Grafana", true),
-    ("objects", "RustFS", true),
-    ("office", "ONLYOFFICE Docs", true),
-    ("search", "Meilisearch (community edition)", true),
-    ("wiki", "BookStack", true),
-];
 
 pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
     if facts.version != FACTS_VERSION {
@@ -237,7 +218,8 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
     }
 
     // Ports the entry needs.
-    for port in PUBLISHED_PORTS {
+    let entry_ports = [answers.entry.http_port, answers.entry.https_port];
+    for port in entry_ports {
         if facts.listening_tcp.contains(&port) {
             add(
                 Level::Blocker,
@@ -325,21 +307,24 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
         add(Level::Note, check, format!("not read: {}", scrub(why)));
     }
 
-    // What the services are.
+    // What the services are: the base tier's manifest, as `render` reads it.
+    let manifest = Manifest::base();
+    let mut base: Vec<_> = manifest
+        .services
+        .iter()
+        .filter(|s| s.wanted(answers))
+        .collect();
+    base.sort_by(|a, b| a.name.cmp(&b.name));
     let mut services = Vec::new();
     let mut directories = vec![answers.data_dir.clone(), answers.backup_dir.clone()];
-    for (name, component, keeps_data) in BASE {
-        if name == "office" && !answers.office {
-            continue;
-        }
-        if name == "gateway" && answers.model_provider == Provider::None {
-            continue;
-        }
-        let data = keeps_data.then(|| format!("{}/{name}", answers.data_dir.trim_end_matches('/')));
+    for s in base {
+        let data = s
+            .keeps_data()
+            .then(|| format!("{}/{}", answers.data_dir, s.name));
         directories.extend(data.clone());
         services.push(Service {
-            name: name.into(),
-            component: component.into(),
+            name: s.name.clone(),
+            component: s.component.clone(),
             data,
         });
     }
@@ -364,7 +349,11 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             packages,
             directories,
             services,
-            firewall_open_tcp: PUBLISHED_PORTS.to_vec(),
+            firewall_open_tcp: if answers.entry.loopback() {
+                Vec::new()
+            } else {
+                entry_ports.to_vec()
+            },
             license: answers.license_file.is_some(),
         },
     })
@@ -673,6 +662,60 @@ mod tests {
         let time: Vec<_> = p.findings.iter().filter(|x| x.check == "time").collect();
         assert_eq!(time.len(), 1);
         assert!(time[0].message.contains("timedatectl"));
+    }
+
+    #[test]
+    fn services_come_from_the_manifest_and_follow_the_answers() {
+        let names = |a: &Answers| -> Vec<String> {
+            plan(&linux(), a)
+                .unwrap()
+                .changes
+                .services
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        assert_eq!(
+            names(&answers()),
+            [
+                "backup", "cache", "database", "entry", "login", "metrics", "objects", "office",
+                "search", "wiki"
+            ]
+        );
+        let a = Answers {
+            office: false,
+            model_provider: Provider::Kimi,
+            ..answers()
+        };
+        assert!(names(&a).contains(&"gateway".to_string()));
+        assert!(!names(&a).contains(&"office".to_string()));
+        let p = plan(&linux(), &answers()).unwrap();
+        let backup = p
+            .changes
+            .services
+            .iter()
+            .find(|s| s.name == "backup")
+            .unwrap();
+        assert_eq!(backup.data, None);
+        assert!(p
+            .changes
+            .directories
+            .contains(&"/srv/zerg/wiki".to_string()));
+    }
+
+    #[test]
+    fn a_moved_entry_needs_its_own_ports() {
+        let mut a = answers();
+        a.entry.bind = "127.0.0.1".into();
+        a.entry.http_port = 18080;
+        a.entry.https_port = 18443;
+        let mut f = linux();
+        f.listening_tcp.push(443);
+        let p = plan(&f, &a).unwrap();
+        assert!(p.ready);
+        assert!(p.changes.firewall_open_tcp.is_empty());
+        f.listening_tcp.push(18443);
+        assert!(!plan(&f, &a).unwrap().ready);
     }
 
     #[test]

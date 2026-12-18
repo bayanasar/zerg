@@ -34,6 +34,43 @@ pub struct Answers {
     /// The path of a licence file, for paid parts. None for the open edition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_file: Option<String>,
+    /// Where the entry listens on the machine. Not asked by setup: the
+    /// default, every address on ports 80 and 443, is what an install
+    /// wants; a trial on a busy machine may move it.
+    #[serde(default, skip_serializing_if = "Entry::is_default")]
+    pub entry: Entry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    /// The address the entry's ports are published on.
+    pub bind: String,
+    pub http_port: u16,
+    pub https_port: u16,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Entry {
+            bind: "0.0.0.0".into(),
+            http_port: 80,
+            https_port: 443,
+        }
+    }
+}
+
+impl Entry {
+    fn is_default(&self) -> bool {
+        *self == Entry::default()
+    }
+
+    /// Whether only this machine can reach the entry.
+    pub fn loopback(&self) -> bool {
+        self.bind
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +108,7 @@ impl Default for Answers {
             office: true,
             windows_landing: Landing::Auto,
             license_file: None,
+            entry: Entry::default(),
         }
     }
 }
@@ -109,11 +147,35 @@ impl Answers {
                     "answers: {name} {dir:?} must be an absolute Linux path, written plainly (no `.`, `..`, `//` or trailing `/`)"
                 ));
             }
+            // Compose would read these as separators or variables.
+            if dir.contains([':', '$']) || dir.contains(char::is_whitespace) {
+                return Err(format!(
+                    "answers: {name} {dir:?} must not hold `:`, `$` or spaces"
+                ));
+            }
         }
         if under(&self.backup_dir, &self.data_dir) || under(&self.data_dir, &self.backup_dir) {
             return Err("answers: backup_dir and data_dir must not contain each other".into());
         }
+        let e = &self.entry;
+        if e.bind.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!(
+                "answers: entry.bind {:?} is not an IP address",
+                e.bind
+            ));
+        }
+        if e.http_port == 0 || e.https_port == 0 || e.http_port == e.https_port {
+            return Err("answers: entry's http_port and https_port must be two ports".into());
+        }
         Ok(())
+    }
+
+    /// What a browser opens to reach the route `host`.
+    pub fn public_url(&self, host: &str) -> String {
+        match self.entry.https_port {
+            443 => format!("https://{host}.{}", self.portal_domain),
+            port => format!("https://{host}.{}:{port}", self.portal_domain),
+        }
     }
 }
 
@@ -300,11 +362,37 @@ mod tests {
             assert!(!normal_absolute(p), "{p}");
         }
         assert!(normal_absolute("/srv/zerg"));
+        for d in ["/srv/my data", "/srv/a:b", "/srv/$HOME"] {
+            let a = Answers {
+                data_dir: d.into(),
+                ..Answers::default()
+            };
+            assert!(a.check().is_err(), "{d}");
+        }
         let a = Answers {
             backup_dir: "/srv/./zerg/backup".into(),
             ..Answers::default()
         };
         assert!(a.check().is_err());
+    }
+
+    #[test]
+    fn the_entry_is_on_80_and_443_unless_moved() {
+        let a = Answers::default();
+        assert!(!a.to_yaml().contains("entry"));
+        assert_eq!(a.public_url("wiki"), "https://wiki.zerg.internal");
+        let moved = |bind: &str, http: u16| {
+            format!(
+                "{}entry:\n  bind: {bind}\n  http_port: {http}\n  https_port: 18443\n",
+                a.to_yaml()
+            )
+        };
+        let b = Answers::from_yaml(&moved("127.0.0.1", 18080)).unwrap();
+        assert!(b.entry.loopback());
+        assert_eq!(b.public_url("wiki"), "https://wiki.zerg.internal:18443");
+        assert_eq!(Answers::from_yaml(&b.to_yaml()).unwrap(), b);
+        assert!(Answers::from_yaml(&moved("localhost", 18080)).is_err());
+        assert!(Answers::from_yaml(&moved("127.0.0.1", 18443)).is_err());
     }
 
     #[test]
