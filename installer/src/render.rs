@@ -357,7 +357,7 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
                 } else {
                     a.entry.http_port
                 };
-                format!("{}:{host}:{}", a.entry.bind, c.ports[p])
+                format!("{}:{host}:{}", bind_address(&a.entry.bind), c.ports[p])
             })
             .collect();
 
@@ -446,6 +446,15 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
     };
     let yaml = serde_norway::to_string(&compose).map_err(|e| format!("compose: {e}"))?;
     Ok(format!("# {HEADER}\n{yaml}"))
+}
+
+/// The bind address as Compose's port syntax takes it: an IPv6 address in
+/// brackets, so its colons are not read as separators.
+fn bind_address(bind: &str) -> String {
+    match bind.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+        _ => bind.to_string(),
+    }
 }
 
 /// The routes of the containers the answers keep, by host.
@@ -1062,6 +1071,18 @@ mod tests {
             }
         }
         assert!(y.contains("https://login.zerg.internal:18443"));
+    }
+
+    #[test]
+    fn an_ipv6_entry_is_bracketed() {
+        let mut a = Answers::default();
+        a.entry.bind = "::1".into();
+        let y = compose(&manifest(), &a).unwrap();
+        assert!(y.contains("[::1]:80:80"), "{y}");
+        assert!(y.contains("[::1]:443:443"));
+        a.entry.bind = "::".into();
+        assert!(compose(&manifest(), &a).unwrap().contains("[::]:443:443"));
+        assert_eq!(bind_address("0.0.0.0"), "0.0.0.0");
     }
 
     #[test]
