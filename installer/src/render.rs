@@ -807,10 +807,14 @@ mod tests {
         Manifest::base()
     }
 
-    fn answers(dir: &Path) -> Answers {
+    /// Render writes only into its output directory; the data and backup
+    /// directories are names in compose.yaml, never touched. So they are
+    /// fixed here, whatever the temporary directory looks like (on Windows,
+    /// `C:\…`, which the answers rightly refuse as a Linux path).
+    fn answers() -> Answers {
         Answers {
-            data_dir: format!("{}/data", dir.display()),
-            backup_dir: format!("{}/backup", dir.display()),
+            data_dir: "/srv/zerg-test/data".into(),
+            backup_dir: "/srv/zerg-test/backup".into(),
             ..Answers::default()
         }
     }
@@ -835,6 +839,15 @@ mod tests {
     }
 
     #[test]
+    fn render_leaves_the_data_directories_alone() {
+        let dir = scratch("alone");
+        let out = dir.join("out");
+        render_to(&out, &manifest(), &answers()).unwrap();
+        assert!(!Path::new("/srv/zerg-test").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn compose_is_the_same_bytes_every_time() {
         let a = Answers::default();
         let m = manifest();
@@ -844,7 +857,7 @@ mod tests {
     #[test]
     fn a_whole_render_is_the_same_bytes_every_time() {
         let dir = scratch("again");
-        let a = answers(&dir);
+        let a = answers();
         let out = dir.join("out");
         render_to(&out, &manifest(), &a).unwrap();
         let first = read_tree(&out);
@@ -949,7 +962,7 @@ mod tests {
     #[test]
     fn a_dropped_service_leaves_no_files_behind() {
         let dir = scratch("drop");
-        let mut a = answers(&dir);
+        let mut a = answers();
         let out = dir.join("out");
         render_to(&out, &manifest(), &a).unwrap();
         assert!(out.join("env/onlyoffice.env").exists());
@@ -964,7 +977,7 @@ mod tests {
     #[test]
     fn secrets_are_not_made_again() {
         let dir = scratch("keep");
-        let a = answers(&dir);
+        let a = answers();
         let out = dir.join("out");
         let first = render_to(&out, &manifest(), &a).unwrap();
         assert!(first.secrets_made > 0);
@@ -986,7 +999,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("mode");
         let out = dir.join("out");
-        render_to(&out, &manifest(), &answers(&dir)).unwrap();
+        render_to(&out, &manifest(), &answers()).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&out.join("secrets")), 0o700);
         for p in walk(&out.join("secrets"))
@@ -1002,7 +1015,7 @@ mod tests {
     fn no_secret_is_in_compose_or_config() {
         let dir = scratch("leak");
         let out = dir.join("out");
-        render_to(&out, &manifest(), &answers(&dir)).unwrap();
+        render_to(&out, &manifest(), &answers()).unwrap();
         let secrets: Vec<String> = walk(&out.join("secrets"))
             .iter()
             .map(|p| fs::read_to_string(p).unwrap())
