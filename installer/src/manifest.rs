@@ -293,6 +293,14 @@ impl Mount {
 }
 
 impl Container {
+    /// `repository:tag`, or `repository:tag@digest` once mirrored.
+    pub fn image_ref(&self) -> String {
+        match &self.digest {
+            Some(d) => format!("{}:{}@{d}", self.image, self.tag),
+            None => format!("{}:{}", self.image, self.tag),
+        }
+    }
+
     /// Every secret it uses, by name.
     pub fn secrets(&self) -> impl Iterator<Item = &str> {
         self.secret_env
@@ -360,8 +368,24 @@ impl Manifest {
             .flat_map(|s| s.containers.iter().map(move |c| (s, c)))
     }
 
+    pub fn container(&self, name: &str) -> Option<(&Service, &Container)> {
+        self.containers().find(|(_, c)| c.name == name)
+    }
+
     pub fn with_role(&self, role: Role) -> Option<(&Service, &Container)> {
         self.containers().find(|(_, c)| c.role == Some(role))
+    }
+
+    /// The services the answers keep, and their containers.
+    pub fn wanted<'a>(
+        &'a self,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = (&'a Service, &'a Container)> {
+        self.containers().filter(|(s, _)| s.wanted(answers))
+    }
+
+    pub fn secret(&self, name: &str) -> Option<&Secret> {
+        self.secrets.iter().find(|s| s.name == name)
     }
 
     /// The placeholders' values for these answers.

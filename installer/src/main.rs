@@ -3,14 +3,16 @@
 //! Zerg's installer. v0 does the first two steps of
 //! preflight → plan → a person agrees → apply → verify → rollback:
 //! `preflight` reads the machine and changes nothing; `plan` says what an
-//! install would change. The later steps exist as commands and say they are
-//! not there yet.
+//! install would change. `render` writes the files an install runs from,
+//! without running them. The later steps exist as commands and say they
+//! are not there yet.
 
 mod answers;
 mod facts;
 mod manifest;
 mod plan;
 mod probe;
+mod render;
 
 use std::fs;
 use std::io::{self, Write};
@@ -21,6 +23,7 @@ use clap::{Parser, Subcommand};
 
 use answers::Answers;
 use facts::Facts;
+use manifest::Manifest;
 
 /// Where preflight tries to connect, unless told otherwise: the model
 /// providers' endpoints and the public source.
@@ -36,7 +39,7 @@ const NOT_YET: u8 = 3;
 const BLOCKED: u8 = 4;
 
 #[derive(Parser)]
-#[command(version, about = "Zerg's installer: preflight and plan (v0)")]
+#[command(version, about = "Zerg's installer: preflight, plan and render (v0)")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -62,6 +65,18 @@ enum Cmd {
         /// Write the plan here instead of to standard output.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Write the files the services run from: a Compose project, its
+    /// configuration, and secrets made on this machine. Runs nothing.
+    Render {
+        /// The stack manifest; the base tier's built-in one if not given.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        answers: PathBuf,
+        /// The directory to write into. Secrets already in it are kept.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Ask the questions, write the answers, run preflight and plan.
     /// Writes answers.yaml, facts.json and plan.yaml into DIR.
@@ -108,6 +123,30 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             eprint!("{}", plan.summary());
             Ok(if plan.ready { 0 } else { BLOCKED })
         }
+        Cmd::Render {
+            manifest,
+            answers,
+            out,
+        } => {
+            let manifest = match manifest {
+                Some(p) => Manifest::from_yaml(&read(&p)?)?,
+                None => Manifest::base(),
+            };
+            let answers = Answers::from_yaml(&read(&answers)?)?;
+            let r = render::render_to(&out, &manifest, &answers)?;
+            eprintln!(
+                "Rendered {} services ({} containers) into {}: {} files; {} secrets made, {} kept.\n\
+                 Start them with: docker compose --project-directory {} up -d",
+                r.services.len(),
+                r.containers,
+                out.display(),
+                r.files,
+                r.secrets_made,
+                r.secrets_kept,
+                out.display()
+            );
+            Ok(0)
+        }
         Cmd::Setup { dir } => {
             let facts = probe::preflight(&egress_or_default(Vec::new()));
             eprint!("{}", facts_summary(&facts));
@@ -131,7 +170,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             Ok(if plan.ready { 0 } else { BLOCKED })
         }
         Cmd::Apply | Cmd::Verify | Cmd::Rollback => {
-            eprintln!("zerg: not in this version; v0 has preflight, plan and setup");
+            eprintln!("zerg: not in this version; v0 has preflight, plan, render and setup");
             Ok(NOT_YET)
         }
     }

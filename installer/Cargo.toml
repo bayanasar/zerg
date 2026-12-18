@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
 publish = false
-description = "Zerg's installer: a read-only preflight and a plan of what an install would change"
+description = "Zerg's installer: a read-only preflight, a plan of what an install would change, and the files it runs from"
 
 [[bin]]
 name = "zerg"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_norway = "0.9"
