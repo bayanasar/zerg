@@ -616,8 +616,24 @@ impl Manifest {
                     )));
                 }
             }
-            if c.tls.is_some() && c.role != Some(Role::Entry) {
-                e.push(at("tls is the entry's".into()));
+            if let Some(tls) = &c.tls {
+                if c.role != Some(Role::Entry) {
+                    e.push(at("tls is the entry's".into()));
+                }
+                // Both are written into the Caddyfile as they stand.
+                let url = tls.acme_ca.strip_prefix("https://").unwrap_or("");
+                if url.is_empty() || !url_chars(url) {
+                    e.push(at(format!(
+                        "tls acme_ca {:?} is not an https URL",
+                        tls.acme_ca
+                    )));
+                }
+                if !tls.acme_ca_root.starts_with('/') || !url_chars(&tls.acme_ca_root) {
+                    e.push(at(format!(
+                        "tls acme_ca_root {:?} is not an absolute path",
+                        tls.acme_ca_root
+                    )));
+                }
             }
 
             // Secrets.
@@ -735,7 +751,7 @@ impl Manifest {
                     e.push(at("a job has no route".into()));
                 }
                 if let Some(h) = &r.home {
-                    if !h.starts_with('/') || h.contains(char::is_whitespace) {
+                    if !h.starts_with('/') || !url_chars(h) {
                         e.push(at(format!("route home {h:?} is not a path")));
                     }
                 }
@@ -889,6 +905,14 @@ fn label(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// What a URL or path may hold when it is written into the Caddyfile as a
+/// bare token: no space, quote, brace, `#` or `;`, which Caddy reads as
+/// syntax, and nothing outside printable ASCII.
+fn url_chars(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~:/?&=%+@,!*()[]".contains(c))
+}
+
 fn env_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with(|c: char| c.is_ascii_digit())
@@ -943,6 +967,33 @@ mod tests {
         assert!(Manifest::from_yaml(&text).is_err());
         let text = BASE.replace("licence: MIT\n", "licence: MIT\n        restart: always\n");
         assert!(Manifest::from_yaml(&text).is_err());
+    }
+
+    #[test]
+    fn strings_for_the_caddyfile_are_urls_and_paths() {
+        fn tls(m: &mut Manifest) -> &mut Tls {
+            c(m, "caddy").tls.as_mut().unwrap()
+        }
+        for bad in [
+            "https://step-ca:9000/acme {\n}",
+            "https://x/\"y",
+            "https://x/#y",
+            "http://step-ca:9000/acme/acme/directory",
+            "https://",
+        ] {
+            fails(|m| tls(m).acme_ca = bad.into(), "is not an https URL");
+        }
+        for bad in ["ca-certs/root_ca.crt", "/ca certs/root_ca.crt", "/x}\n{"] {
+            fails(
+                |m| tls(m).acme_ca_root = bad.into(),
+                "is not an absolute path",
+            );
+        }
+        fails(
+            |m| c(m, "rustfs").route.as_mut().unwrap().home = Some("/a;b".into()),
+            "is not a path",
+        );
+        assert!(base().validate().is_ok());
     }
 
     #[test]
