@@ -37,7 +37,9 @@ What is here now:
     same bytes for the same answers), the entry's `Caddyfile`, the login
     realm, and random secrets made on this machine (`secrets/`, kept on
     every later render). `--manifest FILE` takes another manifest than
-    the built-in one.
+    the built-in one. It refuses to run on Windows, where the
+    secrets would lack the Unix permissions that are their only
+    protection: run it inside the Linux the services run in.
   - `apply`, `verify` and `rollback` come in later versions.
 - `gateway/`: Zerg's own model gateway: one address for the models a company
   uses, a key for each person, quotas for departments and a record of every

@@ -62,6 +62,15 @@ pub struct Report {
 /// Renders into `out`: makes the secrets the services need that are not
 /// there yet, then writes every file.
 pub fn render_to(out: &Path, manifest: &Manifest, answers: &Answers) -> Result<Report, String> {
+    // Secrets are kept from everyone but their owner by Unix permissions;
+    // a Windows file system has none of those, so nothing is written there.
+    if !cfg!(unix) {
+        return Err(
+            "render keeps secrets readable by their owner only, which needs a Unix \
+                    file system: on Windows, run it inside the Linux the services run in"
+                .into(),
+        );
+    }
     answers.check()?;
     let needed = needed_secrets(manifest, answers);
     let (values, made) = ensure_secrets(&out.join("secrets"), &needed)?;
@@ -826,6 +835,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn read_tree(dir: &Path) -> BTreeMap<String, String> {
         walk(dir)
             .into_iter()
@@ -838,6 +848,16 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn render_refuses_where_secrets_cannot_be_kept() {
+        let out = scratch("not-unix");
+        let err = render_to(&out, &manifest(), &answers()).unwrap_err();
+        assert!(err.contains("Unix file system"), "{err}");
+        assert!(!out.join("secrets").exists());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn render_leaves_the_data_directories_alone() {
         let dir = scratch("alone");
@@ -854,6 +874,7 @@ mod tests {
         assert_eq!(compose(&m, &a).unwrap(), compose(&m, &a).unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_whole_render_is_the_same_bytes_every_time() {
         let dir = scratch("again");
@@ -968,6 +989,7 @@ mod tests {
         assert!(!y.contains("COOKIE_DOMAIN"), "{y}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dropped_service_leaves_no_files_behind() {
         let dir = scratch("drop");
@@ -983,6 +1005,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn secrets_are_not_made_again() {
         let dir = scratch("keep");
@@ -1020,6 +1043,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_secret_is_in_compose_or_config() {
         let dir = scratch("leak");
