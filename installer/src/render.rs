@@ -960,6 +960,15 @@ mod tests {
     }
 
     #[test]
+    fn the_session_cookie_is_its_hosts_own() {
+        // A cookie for the whole domain would reach every service under
+        // it, including those that do not sign in through forward_auth.
+        let y = compose(&manifest(), &Answers::default()).unwrap();
+        assert!(y.contains("OAUTH2_PROXY_COOKIE_SECURE"));
+        assert!(!y.contains("COOKIE_DOMAIN"), "{y}");
+    }
+
+    #[test]
     fn a_dropped_service_leaves_no_files_behind() {
         let dir = scratch("drop");
         let mut a = answers();

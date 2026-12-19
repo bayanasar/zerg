@@ -117,7 +117,10 @@ services:
           OAUTH2_PROXY_OIDC_JWKS_URL: "{{realm_internal}}/protocol/openid-connect/certs"
           OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
           OAUTH2_PROXY_EMAIL_DOMAINS: "*"
-          OAUTH2_PROXY_COOKIE_DOMAINS: ".{{domain}}"
+          # No cookie domain: the session cookie stays on the host that
+          # set it, so services that do not sign in through here (wiki,
+          # office, metrics) never receive it. Each forward_auth host
+          # signs in once, through login's own session.
           OAUTH2_PROXY_WHITELIST_DOMAINS: ".{{domain}}:*"
           OAUTH2_PROXY_COOKIE_SECURE: "true"
           OAUTH2_PROXY_REVERSE_PROXY: "true"
