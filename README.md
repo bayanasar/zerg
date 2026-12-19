@@ -23,7 +23,9 @@ What is here now:
 - `installer/`: the `zerg` command. It does the first steps of an install:
   - `zerg preflight` reads the machine: system, processors, memory, disks,
     GPUs, ports in use, the container engine, DNS, proxies, time sync, and on
-    Windows the edition, Hyper-V and WSL. It writes the facts as JSON.
+    Windows the edition, Hyper-V and WSL. It writes the facts as JSON. It
+    connects nowhere unless given `--egress host:port`; `setup` tries only
+    the chosen model provider's endpoint, and says so first.
   - `zerg plan --facts facts.json --answers answers.yaml` says what an
     install would change, and what stands in its way. The same facts and
     answers always give the same plan, byte for byte, so it can be reviewed

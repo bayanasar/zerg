@@ -2,8 +2,9 @@
 
 //! Preflight: reads the machine and changes nothing. It opens files to read
 //! them, runs commands that only report (`nvidia-smi`, `docker version`,
-//! `timedatectl show`, `reg query`, ...), and opens TCP connections that it
-//! closes at once. It writes no file and starts no service.
+//! `timedatectl show`, `reg query`, ...), and opens TCP connections, closed
+//! at once, only to the `host:port` pairs it is given. It writes no file and
+//! starts no service.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -261,7 +262,8 @@ fn kept(mount: &std::path::Path, fs: &std::ffi::OsStr) -> bool {
         && mount != "/run"
 }
 
-fn reachable(target: &str) -> bool {
+/// Whether a TCP connection to `target` (`host:port`) opens.
+pub fn reachable(target: &str) -> bool {
     let Ok(addrs) = target.to_socket_addrs() else {
         return false;
     };

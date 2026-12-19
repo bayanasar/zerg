@@ -25,14 +25,6 @@ use answers::Answers;
 use facts::Facts;
 use manifest::Manifest;
 
-/// Where preflight tries to connect, unless told otherwise: the model
-/// providers' endpoints and the public source.
-const DEFAULT_EGRESS: [&str; 3] = [
-    "api.minimaxi.com:443",
-    "api.moonshot.cn:443",
-    "github.com:443",
-];
-
 /// Exit codes: 0 done; 1 failed; 3 not in this version; 4 a plan was made
 /// and something blocks the install.
 const NOT_YET: u8 = 3;
@@ -52,7 +44,8 @@ enum Cmd {
         /// Write the facts here instead of to standard output.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// A `host:port` to try to reach; repeat for more. Replaces the defaults.
+        /// A `host:port` to try to reach; repeat for more. Without one,
+        /// preflight connects nowhere.
         #[arg(long)]
         egress: Vec<String>,
     },
@@ -105,7 +98,8 @@ fn main() -> ExitCode {
 fn run(cmd: Cmd) -> Result<u8, String> {
     match cmd {
         Cmd::Preflight { out, egress } => {
-            let facts = probe::preflight(&egress_or_default(egress));
+            announce(&egress);
+            let facts = probe::preflight(&egress);
             emit(out.as_deref(), &facts_json(&facts))?;
             eprint!("{}", facts_summary(&facts));
             Ok(0)
@@ -148,7 +142,9 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             Ok(0)
         }
         Cmd::Setup { dir } => {
-            let facts = probe::preflight(&egress_or_default(Vec::new()));
+            // Nothing is tried on the network until the answers say what
+            // the install needs to reach.
+            let mut facts = probe::preflight(&[]);
             eprint!("{}", facts_summary(&facts));
             let stdin = io::stdin();
             let answers = answers::ask(
@@ -157,6 +153,13 @@ fn run(cmd: Cmd) -> Result<u8, String> {
                 facts.os.family == "windows",
             )
             .map_err(|e| format!("setup: {e}"))?;
+            if let Some(endpoint) = answers.model_provider.endpoint() {
+                announce(&[endpoint.to_string()]);
+                facts
+                    .network
+                    .egress
+                    .insert(endpoint.to_string(), probe::reachable(endpoint));
+            }
             let plan = plan::plan(&facts, &answers)?;
             fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             emit(Some(&dir.join("answers.yaml")), &answers.to_yaml())?;
@@ -176,11 +179,10 @@ fn run(cmd: Cmd) -> Result<u8, String> {
     }
 }
 
-fn egress_or_default(given: Vec<String>) -> Vec<String> {
-    if given.is_empty() {
-        DEFAULT_EGRESS.iter().map(|s| s.to_string()).collect()
-    } else {
-        given
+/// Says where preflight is about to connect, before it does.
+fn announce(egress: &[String]) {
+    if !egress.is_empty() {
+        eprintln!("Trying to connect to: {}", egress.join(", "));
     }
 }
 

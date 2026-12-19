@@ -87,6 +87,17 @@ pub enum Provider {
     None,
 }
 
+impl Provider {
+    /// The `host:port` the model gateway sends this provider's requests to.
+    pub fn endpoint(self) -> Option<&'static str> {
+        match self {
+            Provider::Kimi => Some("api.moonshot.cn:443"),
+            Provider::Minimax => Some("api.minimaxi.com:443"),
+            Provider::None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Landing {

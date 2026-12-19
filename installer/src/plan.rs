@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::answers::{Answers, Landing, Provider};
+use crate::answers::{Answers, Landing};
 use crate::facts::{scrub, Facts, FACTS_VERSION};
 use crate::manifest::Manifest;
 
@@ -268,12 +268,7 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
         );
     }
 
-    let provider_endpoint = match answers.model_provider {
-        Provider::Kimi => Some("api.moonshot.cn:443"),
-        Provider::Minimax => Some("api.minimaxi.com:443"),
-        Provider::None => None,
-    };
-    if let Some(endpoint) = provider_endpoint {
+    if let Some(endpoint) = answers.model_provider.endpoint() {
         match facts.network.egress.get(endpoint) {
             Some(true) => {}
             Some(false) => add(
@@ -284,7 +279,7 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             None => add(
                 Level::Note,
                 "egress",
-                format!("{endpoint} was not tried at preflight"),
+                format!("{endpoint} was not tried at preflight; try it with --egress {endpoint}"),
             ),
         }
     }
@@ -483,6 +478,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::answers::Provider;
     use crate::facts::*;
 
     fn linux() -> Facts {
@@ -648,6 +644,37 @@ mod tests {
         let p = plan(&f, &answers()).unwrap();
         assert!(!p.to_yaml().contains("s3cret"));
         assert!(!p.summary().contains("s3cret"));
+    }
+
+    #[test]
+    fn only_the_chosen_providers_endpoint_is_checked() {
+        let mut f = linux();
+        let mut a = answers();
+        a.model_provider = Provider::Kimi;
+        let egress = |p: &Plan| -> Vec<Finding> {
+            p.findings
+                .iter()
+                .filter(|x| x.check == "egress")
+                .cloned()
+                .collect()
+        };
+        // Not tried: a note that says how to try it.
+        let e = egress(&plan(&f, &a).unwrap());
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].level, Level::Note);
+        assert!(e[0].message.contains("--egress api.moonshot.cn:443"));
+        // Tried and not reached: a warning. Another provider's endpoint is
+        // not the gateway's business.
+        f.network.egress.insert("api.moonshot.cn:443".into(), false);
+        f.network
+            .egress
+            .insert("api.minimaxi.com:443".into(), false);
+        let e = egress(&plan(&f, &a).unwrap());
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].level, Level::Warning);
+        // No provider: nothing to reach.
+        a.model_provider = Provider::None;
+        assert!(egress(&plan(&f, &a).unwrap()).is_empty());
     }
 
     #[test]
