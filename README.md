@@ -78,6 +78,18 @@ entry:
   https_port: 18443
 ```
 
+## Known limits
+
+- The wiki checks sign-ins against login's public key, copied once when
+  the stack starts. After a new signing key is made in the `zerg` realm
+  (Realm settings, Keys), the wiki refuses every sign-in until the key is
+  copied again:
+
+  ```
+  docker compose --project-directory /srv/zerg-run run --rm wiki-login-key
+  docker compose --project-directory /srv/zerg-run restart bookstack
+  ```
+
 ## Build
 
 ```
