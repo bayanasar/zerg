@@ -1,6 +1,7 @@
 # On the forge, which reads this directory and then ignores
 # .github/workflows. The same steps as .github/workflows/ci.yml, on the
-# forge's runner: keep the two in step.
+# forge's runner: keep the two in step (installer/tests/ci_in_step.rs fails
+# when they drift).
 name: CI
 
 on:
