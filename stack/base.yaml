@@ -477,13 +477,22 @@ services:
           GF_AUTH_GENERIC_OAUTH_AUTH_URL: "{{issuer}}/protocol/openid-connect/auth"
           GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "{{realm_internal}}/protocol/openid-connect/token"
           GF_AUTH_GENERIC_OAUTH_API_URL: "{{realm_internal}}/protocol/openid-connect/userinfo"
+          # Members of the realm's admin group administer Grafana, the
+          # server as well as its dashboards; everyone else views. Set
+          # again at every sign-in, so leaving the group takes it away. A
+          # person in no group may have no groups claim at all: it is read
+          # as an empty list then.
+          GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*] || `[]`, '{{admin_group}}') && 'GrafanaAdmin' || 'Viewer'"
+          GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN: "true"
           GF_AUTH_SIGNOUT_REDIRECT_URL: "{{issuer}}/protocol/openid-connect/logout"
+        # The local admin stays, as the way in when login is down: its
+        # form is at /login?disableAutoLogin.
         secret_env:
           GF_SECURITY_ADMIN_PASSWORD: grafana-admin-password
           GF_DATABASE_PASSWORD: grafana-db-password
           GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: metrics-oidc-secret
         database: { name: grafana, password: grafana-db-password }
-        oidc: { client: metrics, secret: metrics-oidc-secret, callback: /login/generic_oauth }
+        oidc: { client: metrics, secret: metrics-oidc-secret, callback: /login/generic_oauth, groups: true }
         files:
           datasources.yaml: |
             apiVersion: 1

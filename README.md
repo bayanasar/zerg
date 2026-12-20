@@ -72,7 +72,11 @@ Every service reports healthy within a few minutes. Then:
 - Put the people who run the install in the realm's `admins` group
   (Groups, then Members). The group starts empty, and only its members
   get into the object storage console (`objects.`) and the model
-  gateway's console: anyone else who signs in is refused there.
+  gateway's console: anyone else who signs in is refused there. They
+  are Grafana's administrators too (`metrics.`), where everyone else
+  may only look. Grafana's own `admin`, with the password in
+  `secrets/grafana-admin-password`, is kept for when login is down:
+  its form is at `https://metrics.<portal_domain>/login?disableAutoLogin`.
 
 `secrets/` and `env/` are readable by their owner only and hold every
 password of the install: keep them with the backups. To try the tier on

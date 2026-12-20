@@ -1105,6 +1105,30 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_group_administers_grafana_and_everyone_else_views() {
+        let m = manifest();
+        let a = Answers::default();
+        let env = environment(&compose(&m, &a).unwrap(), "grafana");
+        assert_eq!(
+            env["GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH"],
+            format!(
+                "contains({GROUPS_CLAIM}[*] || `[]`, '{}') && 'GrafanaAdmin' || 'Viewer'",
+                m.admin_group
+            )
+        );
+        assert_eq!(
+            env["GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN"],
+            "true"
+        );
+        let r: serde_json::Value = serde_json::from_str(&realm(&m, &a)).unwrap();
+        let mappers = client(&r, "metrics")["protocolMappers"].as_array().unwrap();
+        assert!(mappers
+            .iter()
+            .any(|g| g["config"]["claim.name"] == GROUPS_CLAIM
+                && g["config"]["userinfo.token.claim"] == "true"));
+    }
+
+    #[test]
     fn the_session_cookie_is_its_hosts_own() {
         // A cookie for the whole domain would reach every service under
         // it, including those that do not sign in through forward_auth.
