@@ -915,6 +915,7 @@ mod tests {
         let y = compose(&m, &a).unwrap();
         assert!(!y.contains("onlyoffice"));
         assert!(!y.contains("higress"));
+        assert!(!y.contains("meilisearch"));
         let realm_file = realm(&m, &a);
         assert!(!realm_file.contains("gateway"));
         assert!(!needed_secrets(&m, &a)
@@ -923,9 +924,11 @@ mod tests {
 
         a.office = true;
         a.model_provider = Provider::Minimax;
+        a.search = true;
         let y = compose(&m, &a).unwrap();
         assert!(y.contains("onlyoffice"));
         assert!(y.contains("higress"));
+        assert!(y.contains("meilisearch"));
         assert!(realm(&m, &a).contains("https://gateway.zerg.internal/oauth2/callback"));
         assert!(caddyfile(&m, &a, m.container("caddy").unwrap().1)
             .unwrap()
@@ -940,9 +943,10 @@ mod tests {
         let a = Answers::default();
         let y = compose(&m, &a).unwrap();
         assert!(!y.contains("onlyoffice"), "{y}");
+        assert!(!y.contains("meilisearch"), "{y}");
         assert!(!needed_secrets(&m, &a)
             .iter()
-            .any(|s| s.name == "office-jwt-secret"));
+            .any(|s| s.name == "office-jwt-secret" || s.name == "search-master-key"));
         let c = caddyfile(&m, &a, m.container("caddy").unwrap().1).unwrap();
         assert!(!c.contains("office.zerg.internal"), "{c}");
     }

@@ -30,6 +30,11 @@ pub struct Answers {
     /// Online co-editing of Office documents. Off unless asked for: no
     /// service of the base tier opens documents in it yet.
     pub office: bool,
+    /// Full-text search (Meilisearch). Off unless the file says
+    /// `search: true`; not asked by setup, since no service of the base
+    /// tier searches with it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search: bool,
     /// On Windows: where the Linux that runs the services lives.
     pub windows_landing: Landing,
     /// The path of a licence file, for paid parts. None for the open edition.
@@ -118,6 +123,7 @@ impl Default for Answers {
             backup_dir: "/srv/zerg-backup".into(),
             model_provider: Provider::None,
             office: false,
+            search: false,
             windows_landing: Landing::Auto,
             license_file: None,
             entry: Entry::default(),
@@ -438,6 +444,16 @@ mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("Online Office co-editing: yes or no [no]"));
+    }
+
+    #[test]
+    fn search_is_off_unless_the_file_turns_it_on() {
+        let a = Answers::default();
+        assert!(!a.search);
+        assert!(!a.to_yaml().contains("search"));
+        let on = Answers::from_yaml(&(a.to_yaml() + "search: true\n")).unwrap();
+        assert!(on.search);
+        assert_eq!(Answers::from_yaml(&on.to_yaml()).unwrap(), on);
     }
 
     #[test]

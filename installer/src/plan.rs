@@ -706,10 +706,7 @@ mod tests {
         };
         assert_eq!(
             names(&answers()),
-            [
-                "backup", "cache", "database", "entry", "login", "metrics", "objects", "search",
-                "wiki"
-            ]
+            ["backup", "cache", "database", "entry", "login", "metrics", "objects", "wiki"]
         );
         let a = Answers {
             office: true,

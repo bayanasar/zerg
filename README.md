@@ -14,9 +14,9 @@ What is here now:
   oauth2-proxy for services with no login of their own), login (Keycloak,
   realm `zerg`), database (PostgreSQL), cache (Valkey), objects (RustFS),
   wiki (BookStack and its MariaDB), office (ONLYOFFICE Docs, only when
-  answered `office: true`),
-  gateway (Higress, when a model provider is chosen), search (Meilisearch
-  community edition), metrics (VictoriaMetrics and Grafana) and backup
+  answered `office: true`), gateway (Higress, when a model provider is
+  chosen), search (Meilisearch community edition, only when answered
+  `search: true`), metrics (VictoriaMetrics and Grafana) and backup
   (restic). Each names its image at an exact version, its data, ports,
   secrets, health check, what it waits for, and how people log in to it.
   Every image's licence, and what passing it on asks of us, is in

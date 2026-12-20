@@ -75,6 +75,8 @@ pub enum When {
     Office,
     /// Only if a model provider is chosen.
     ModelProvider,
+    /// Only if `search` is answered yes.
+    Search,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -328,6 +330,7 @@ impl Service {
             None => true,
             Some(When::Office) => answers.office,
             Some(When::ModelProvider) => answers.model_provider != Provider::None,
+            Some(When::Search) => answers.search,
         }
     }
 
@@ -1311,11 +1314,14 @@ mod tests {
                 .map(|s| s.name.clone())
                 .collect()
         };
-        assert!(!names(&a).contains(&"office".to_string()));
-        assert!(!names(&a).contains(&"gateway".to_string()));
+        for optional in ["office", "gateway", "search"] {
+            assert!(!names(&a).contains(&optional.to_string()), "{optional}");
+        }
         a.office = true;
         a.model_provider = Provider::Kimi;
-        assert!(names(&a).contains(&"office".to_string()));
-        assert!(names(&a).contains(&"gateway".to_string()));
+        a.search = true;
+        for optional in ["office", "gateway", "search"] {
+            assert!(names(&a).contains(&optional.to_string()), "{optional}");
+        }
     }
 }

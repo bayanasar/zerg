@@ -393,6 +393,7 @@ services:
   # ---------------------------------------------------------------- search
   - name: search
     component: Meilisearch (community edition)
+    when: search
     note: >-
       The community edition only (getmeili/meilisearch, MIT); never the
       -enterprise image, which needs a commercial licence in production.
