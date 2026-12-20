@@ -69,6 +69,10 @@ Every service reports healthy within a few minutes. Then:
   password in `secrets/keycloak-admin-password`, and add people to the
   `zerg` realm (or connect the company's directory there). Everything
   else signs them in through it.
+- Put the people who run the install in the realm's `admins` group
+  (Groups, then Members). The group starts empty, and only its members
+  get into the object storage console (`objects.`) and the model
+  gateway's console: anyone else who signs in is refused there.
 
 `secrets/` and `env/` are readable by their owner only and hold every
 password of the install: keep them with the backups. To try the tier on

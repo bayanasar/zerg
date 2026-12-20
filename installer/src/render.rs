@@ -1069,6 +1069,41 @@ mod tests {
         assert_eq!(client(&r, "entry")["protocolMappers"], json!([]));
     }
 
+    /// A container's environment, as compose.yaml gives it.
+    fn environment(compose: &str, container: &str) -> BTreeMap<String, String> {
+        let c: serde_norway::Value = serde_norway::from_str(compose).unwrap();
+        c["services"][container]["environment"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().unwrap().to_string(),
+                    v.as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_admin_group_gets_past_forward_auth() {
+        let m = manifest();
+        let a = Answers::default();
+        let env = environment(&compose(&m, &a).unwrap(), "oauth2-proxy");
+        assert_eq!(env["OAUTH2_PROXY_ALLOWED_GROUPS"], m.admin_group);
+        assert_eq!(env["OAUTH2_PROXY_OIDC_GROUPS_CLAIM"], GROUPS_CLAIM);
+        // No scope the realm lacks is asked for.
+        let scopes: Vec<&str> = env["OAUTH2_PROXY_SCOPE"].split(' ').collect();
+        assert_eq!(scopes, ["openid", "email", "profile"]);
+        // And the entry's tokens carry the claim it checks.
+        let r: serde_json::Value = serde_json::from_str(&realm(&m, &a)).unwrap();
+        assert_eq!(r["groups"][0]["name"], m.admin_group.as_str());
+        let mappers = client(&r, "entry")["protocolMappers"].as_array().unwrap();
+        assert!(mappers
+            .iter()
+            .any(|g| g["config"]["claim.name"] == GROUPS_CLAIM));
+    }
+
     #[test]
     fn the_session_cookie_is_its_hosts_own() {
         // A cookie for the whole domain would reach every service under

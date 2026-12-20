@@ -121,7 +121,18 @@ services:
           OAUTH2_PROXY_REDEEM_URL: "{{realm_internal}}/protocol/openid-connect/token"
           OAUTH2_PROXY_OIDC_JWKS_URL: "{{realm_internal}}/protocol/openid-connect/certs"
           OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+          # Every route behind forward_auth is an administrator's console
+          # (objects, gateway): only the realm's admin group gets past,
+          # named in the ID token's groups claim. A signed-in person
+          # outside it is refused. The group is the check, so any e-mail
+          # domain is taken.
+          OAUTH2_PROXY_ALLOWED_GROUPS: "{{admin_group}}"
+          OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
           OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+          # Said outright: with allowed groups, oauth2-proxy would also ask
+          # for a scope named groups, which the realm does not have and
+          # refuses. The claim comes from the client's own mapper.
+          OAUTH2_PROXY_SCOPE: openid email profile
           # No cookie domain: the session cookie stays on the host that
           # set it, so services that do not sign in through here (wiki,
           # office, metrics) never receive it. Each forward_auth host
@@ -137,7 +148,7 @@ services:
           OAUTH2_PROXY_CLIENT_SECRET: entry-oidc-secret
           OAUTH2_PROXY_COOKIE_SECRET: entry-cookie-secret
           OAUTH2_PROXY_REDIS_PASSWORD: valkey-password
-        oidc: { client: entry, secret: entry-oidc-secret, callback: /oauth2/callback }
+        oidc: { client: entry, secret: entry-oidc-secret, callback: /oauth2/callback, groups: true }
         health:
           test: [wget, -q, -O, /dev/null, "http://127.0.0.1:4180/ping"]
         depends_on: [valkey]
