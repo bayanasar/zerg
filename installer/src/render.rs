@@ -547,9 +547,15 @@ fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> Result<String, Str
 
 // ------------------------------------------------------------- login
 
+/// The claim a client's tokens name the person's groups in, when its
+/// manifest asks for them.
+pub const GROUPS_CLAIM: &str = "groups";
+
 /// The realm, with one client per service that logs people in, and one
-/// for the entry's forward_auth. Client secrets are named, not written:
-/// Keycloak fills `${VAR}` from its environment when it imports the file.
+/// for the entry's forward_auth, and the group of the people who run the
+/// install, empty until someone is put in it. Client secrets are named,
+/// not written: Keycloak fills `${VAR}` from its environment when it
+/// imports the file.
 fn realm(m: &Manifest, a: &Answers) -> String {
     let forward_auth_urls: Vec<String> = routes(m, a)
         .filter(|(_, r)| r.login == Login::ForwardAuth)
@@ -570,6 +576,28 @@ fn realm(m: &Manifest, a: &Answers) -> String {
         };
         let redirects: Vec<String> = bases.iter().map(|b| format!("{b}{}", o.callback)).collect();
         let after_logout: Vec<String> = bases.iter().map(|b| format!("{b}/*")).collect();
+        // Group names, not paths: the services compare them with the
+        // manifest's admin_group as it is written.
+        let mappers: Vec<serde_json::Value> = o
+            .groups
+            .then(|| {
+                json!({
+                    "name": GROUPS_CLAIM,
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-group-membership-mapper",
+                    "consentRequired": false,
+                    "config": {
+                        "claim.name": GROUPS_CLAIM,
+                        "full.path": "false",
+                        "id.token.claim": "true",
+                        "access.token.claim": "true",
+                        "userinfo.token.claim": "true",
+                        "introspection.token.claim": "true",
+                    },
+                })
+            })
+            .into_iter()
+            .collect();
         clients.push(json!({
             "clientId": o.client,
             "name": s.name,
@@ -588,6 +616,7 @@ fn realm(m: &Manifest, a: &Answers) -> String {
                 "pkce.code.challenge.method": "S256",
                 "post.logout.redirect.uris": after_logout.join("##"),
             },
+            "protocolMappers": mappers,
         }));
     }
     let realm = json!({
@@ -598,6 +627,7 @@ fn realm(m: &Manifest, a: &Answers) -> String {
         "registrationAllowed": false,
         "loginWithEmailAllowed": true,
         "bruteForceProtected": true,
+        "groups": [{ "name": m.admin_group, "path": format!("/{}", m.admin_group) }],
         "clients": clients,
     });
     serde_json::to_string_pretty(&realm).expect("realm serialises") + "\n"
@@ -997,6 +1027,46 @@ mod tests {
             );
             assert!(files(&m, &a, &BTreeMap::new()).is_err());
         }
+    }
+
+    fn client<'a>(realm: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        realm["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["clientId"] == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_realm_has_the_admin_group_and_names_groups_to_who_asks() {
+        let mut m = manifest();
+        m.admin_group = "operators".into();
+        for c in m.services.iter_mut().flat_map(|s| s.containers.iter_mut()) {
+            if let Some(o) = &mut c.oidc {
+                o.groups = o.client == "wiki";
+            }
+        }
+        let r: serde_json::Value = serde_json::from_str(&realm(&m, &Answers::default())).unwrap();
+        assert_eq!(
+            r["groups"],
+            json!([{ "name": "operators", "path": "/operators" }])
+        );
+        let mappers = client(&r, "wiki")["protocolMappers"].as_array().unwrap();
+        assert_eq!(mappers.len(), 1);
+        let g = &mappers[0];
+        assert_eq!(g["protocolMapper"], "oidc-group-membership-mapper");
+        assert_eq!(g["config"]["claim.name"], GROUPS_CLAIM);
+        assert_eq!(g["config"]["full.path"], "false");
+        for token in [
+            "id.token.claim",
+            "access.token.claim",
+            "userinfo.token.claim",
+        ] {
+            assert_eq!(g["config"][token], "true", "{token}");
+        }
+        // A client that does not ask is told nothing of anyone's groups.
+        assert_eq!(client(&r, "entry")["protocolMappers"], json!([]));
     }
 
     #[test]

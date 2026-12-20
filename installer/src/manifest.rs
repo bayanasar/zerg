@@ -29,6 +29,9 @@ pub struct Manifest {
     pub tier: String,
     /// The login realm every service signs people in through.
     pub realm: String,
+    /// The realm's group of the people who run the install. Services that
+    /// have an administrator role give it to this group's members.
+    pub admin_group: String,
     /// The container whose image runs jobs the renderer makes itself.
     pub helper: String,
     pub secrets: Vec<Secret>,
@@ -229,6 +232,10 @@ pub struct Oidc {
     pub secret: String,
     /// The path login sends the browser back to.
     pub callback: String,
+    /// Whether this client's tokens name the realm groups the person is
+    /// in, by name, in the claim `groups`.
+    #[serde(default)]
+    pub groups: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -352,6 +359,7 @@ impl Service {
 /// What the placeholders stand for.
 pub struct Context {
     pub domain: String,
+    pub admin_group: String,
     /// Public URL by route host.
     pub urls: BTreeMap<String, String>,
     pub issuer: String,
@@ -430,6 +438,7 @@ impl Manifest {
         };
         Context {
             domain: answers.portal_domain.clone(),
+            admin_group: self.admin_group.clone(),
             urls,
             issuer,
             realm_internal,
@@ -449,6 +458,14 @@ impl Manifest {
         }
         if !label(&self.realm) {
             e.push(format!("realm {:?} is not a plain name", self.realm));
+        }
+        // It is written into other services' settings, some of which
+        // quote it: a plain name needs no escaping in any of them.
+        if !label(&self.admin_group) {
+            e.push(format!(
+                "admin_group {:?} is not a plain name",
+                self.admin_group
+            ));
         }
 
         // Names.
@@ -881,6 +898,7 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
         let name = after[..end].trim();
         let value = match name.split_once(':') {
             None if name == "domain" => ctx.domain.clone(),
+            None if name == "admin_group" => ctx.admin_group.clone(),
             None if name == "issuer" => ctx.issuer.clone(),
             None if name == "realm_internal" => ctx.realm_internal.clone(),
             None if name == "realm_via_entry" => ctx.realm_via_entry.clone(),
@@ -1259,6 +1277,14 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_group_is_a_plain_name() {
+        for bad in ["", "Admins", "admins'", "admins group", "a{{b}}"] {
+            fails(|m| m.admin_group = bad.into(), "admin_group");
+        }
+        assert!(base().validate().is_ok());
+    }
+
+    #[test]
     fn one_entry_and_one_login() {
         fails(|m| c(m, "keycloak").role = None, "role Login");
     }
@@ -1300,6 +1326,7 @@ mod tests {
             "https://login.zerg.internal/realms/zerg"
         );
         assert_eq!(expand("a{{ domain }}b", &ctx).unwrap(), "azerg.internalb");
+        assert_eq!(expand("{{admin_group}}", &ctx).unwrap(), "admins");
         assert!(expand("{{domain", &ctx).is_err());
     }
 

@@ -12,6 +12,8 @@
 #
 # Placeholders, filled from the answers when rendered:
 #   {{domain}}          the portal domain
+#   {{admin_group}}     the login realm's group of the people who run the
+#                       install (`admin_group` below)
 #   {{url:NAME}}        the public URL of route NAME, e.g. https://wiki.<domain>
 #   {{issuer}}          the login realm's issuer, as browsers see it
 #   {{realm_internal}}  the same realm, as other containers reach it, over HTTP
@@ -25,6 +27,9 @@
 version: 1
 tier: base
 realm: zerg
+# Members of this group of the realm run the install: services that have
+# an administrator role give it to them, and no one else.
+admin_group: admins
 # The image the renderer uses for jobs it makes itself (setting the owner
 # of data directories). It needs sh, mkdir and chown.
 helper: caddy
