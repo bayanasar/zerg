@@ -933,14 +933,29 @@ mod tests {
     }
 
     #[test]
+    fn the_defaults_start_no_optional_service() {
+        // Nothing in the base tier uses them yet: each runs only when the
+        // answers ask for it.
+        let m = manifest();
+        let a = Answers::default();
+        let y = compose(&m, &a).unwrap();
+        assert!(!y.contains("onlyoffice"), "{y}");
+        assert!(!needed_secrets(&m, &a)
+            .iter()
+            .any(|s| s.name == "office-jwt-secret"));
+        let c = caddyfile(&m, &a, m.container("caddy").unwrap().1).unwrap();
+        assert!(!c.contains("office.zerg.internal"), "{c}");
+    }
+
+    #[test]
     fn the_entry_takes_certificates_from_the_ca_for_every_name() {
         let m = manifest();
         let c = caddyfile(&m, &Answers::default(), m.container("caddy").unwrap().1).unwrap();
         assert!(c.contains("\t\t\tdir https://step-ca:9000/acme/acme/directory\n"));
         assert!(c.contains("\t\t\ttrusted_roots /ca-certs/root_ca.crt\n"));
-        // Office is in, the gateway is not, by default.
+        // Neither office nor the gateway is in by default.
         let sites = c.matches(".zerg.internal {\n").count();
-        assert_eq!(sites, 5);
+        assert_eq!(sites, 4);
         assert_eq!(
             c.matches(".zerg.internal {\n\timport certificates\n")
                 .count(),
@@ -993,7 +1008,10 @@ mod tests {
     #[test]
     fn a_dropped_service_leaves_no_files_behind() {
         let dir = scratch("drop");
-        let mut a = answers();
+        let mut a = Answers {
+            office: true,
+            ..answers()
+        };
         let out = dir.join("out");
         render_to(&out, &manifest(), &a).unwrap();
         assert!(out.join("env/onlyoffice.env").exists());

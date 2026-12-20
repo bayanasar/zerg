@@ -27,7 +27,8 @@ pub struct Answers {
     pub backup_dir: String,
     /// The model provider behind the gateway.
     pub model_provider: Provider,
-    /// Online co-editing of Office documents.
+    /// Online co-editing of Office documents. Off unless asked for: no
+    /// service of the base tier opens documents in it yet.
     pub office: bool,
     /// On Windows: where the Linux that runs the services lives.
     pub windows_landing: Landing,
@@ -116,7 +117,7 @@ impl Default for Answers {
             data_dir: "/srv/zerg".into(),
             backup_dir: "/srv/zerg-backup".into(),
             model_provider: Provider::None,
-            office: true,
+            office: false,
             windows_landing: Landing::Auto,
             license_file: None,
             entry: Entry::default(),
@@ -266,7 +267,7 @@ pub fn ask(
         input,
         output,
         "Online Office co-editing: yes or no",
-        "yes",
+        "no",
         yes_no,
     )?;
     if windows {
@@ -426,6 +427,17 @@ mod tests {
         let mut out = Vec::new();
         let a = ask(&mut input, &mut out, false).unwrap();
         assert_eq!(a, Answers::default());
+    }
+
+    #[test]
+    fn office_is_off_unless_asked_for() {
+        assert!(!Answers::default().office);
+        let mut input = "\n\n\n\nyes\n\n".as_bytes();
+        let mut out = Vec::new();
+        assert!(ask(&mut input, &mut out, false).unwrap().office);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("Online Office co-editing: yes or no [no]"));
     }
 
     #[test]

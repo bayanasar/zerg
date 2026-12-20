@@ -707,17 +707,17 @@ mod tests {
         assert_eq!(
             names(&answers()),
             [
-                "backup", "cache", "database", "entry", "login", "metrics", "objects", "office",
-                "search", "wiki"
+                "backup", "cache", "database", "entry", "login", "metrics", "objects", "search",
+                "wiki"
             ]
         );
         let a = Answers {
-            office: false,
+            office: true,
             model_provider: Provider::Kimi,
             ..answers()
         };
         assert!(names(&a).contains(&"gateway".to_string()));
-        assert!(!names(&a).contains(&"office".to_string()));
+        assert!(names(&a).contains(&"office".to_string()));
         let p = plan(&linux(), &answers()).unwrap();
         let backup = p
             .changes

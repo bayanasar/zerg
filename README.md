@@ -13,7 +13,8 @@ What is here now:
   manifest format: the entry (Caddy, with certificates from step-ca and
   oauth2-proxy for services with no login of their own), login (Keycloak,
   realm `zerg`), database (PostgreSQL), cache (Valkey), objects (RustFS),
-  wiki (BookStack and its MariaDB), office (ONLYOFFICE Docs, optional),
+  wiki (BookStack and its MariaDB), office (ONLYOFFICE Docs, only when
+  answered `office: true`),
   gateway (Higress, when a model provider is chosen), search (Meilisearch
   community edition), metrics (VictoriaMetrics and Grafana) and backup
   (restic). Each names its image at an exact version, its data, ports,
@@ -60,8 +61,8 @@ docker compose --project-directory /srv/zerg-run ps
 Every service reports healthy within a few minutes. Then:
 
 - Point `*.<portal_domain>` at the machine in the company's DNS: people
-  open `https://wiki.<portal_domain>`, `metrics.`, `objects.`, `office.`
-  and `login.`.
+  open `https://wiki.<portal_domain>`, `metrics.`, `objects.` and
+  `login.` (and `office.` when it is on).
 - Have browsers trust the install's certificate authority:
   `<data_dir>/entry/ca/certs/root_ca.crt`.
 - Sign in to `https://login.<portal_domain>/admin` as `admin`, with the

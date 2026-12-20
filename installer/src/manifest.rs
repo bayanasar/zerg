@@ -1311,11 +1311,11 @@ mod tests {
                 .map(|s| s.name.clone())
                 .collect()
         };
-        assert!(names(&a).contains(&"office".to_string()));
-        assert!(!names(&a).contains(&"gateway".to_string()));
-        a.office = false;
-        a.model_provider = Provider::Kimi;
         assert!(!names(&a).contains(&"office".to_string()));
+        assert!(!names(&a).contains(&"gateway".to_string()));
+        a.office = true;
+        a.model_provider = Provider::Kimi;
+        assert!(names(&a).contains(&"office".to_string()));
         assert!(names(&a).contains(&"gateway".to_string()));
     }
 }
