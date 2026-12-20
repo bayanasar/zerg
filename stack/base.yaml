@@ -128,6 +128,12 @@ services:
           # domain is taken.
           OAUTH2_PROXY_ALLOWED_GROUPS: "{{admin_group}}"
           OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
+          # A session older than this is refreshed against login on its
+          # next request, and the groups claim read again: someone taken
+          # out of the group, disabled or signed out in login loses the
+          # consoles within minutes, not when the cookie expires. No
+          # longer than the realm's access token lifespan.
+          OAUTH2_PROXY_COOKIE_REFRESH: 5m
           OAUTH2_PROXY_EMAIL_DOMAINS: "*"
           # Said outright: with allowed groups, oauth2-proxy would also ask
           # for a scope named groups, which the realm does not have and

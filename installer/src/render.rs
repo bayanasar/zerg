@@ -551,6 +551,11 @@ fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> Result<String, Str
 /// manifest asks for them.
 pub const GROUPS_CLAIM: &str = "groups";
 
+/// How long, in seconds, an access token from the realm is good for.
+/// Keycloak's own default, said outright so the services that refresh
+/// their sessions against login can be held to it.
+pub const ACCESS_TOKEN_LIFESPAN: u64 = 300;
+
 /// The realm, with one client per service that logs people in, and one
 /// for the entry's forward_auth, and the group of the people who run the
 /// install, empty until someone is put in it. Client secrets are named,
@@ -627,6 +632,7 @@ fn realm(m: &Manifest, a: &Answers) -> String {
         "registrationAllowed": false,
         "loginWithEmailAllowed": true,
         "bruteForceProtected": true,
+        "accessTokenLifespan": ACCESS_TOKEN_LIFESPAN,
         "groups": [{ "name": m.admin_group, "path": format!("/{}", m.admin_group) }],
         "clients": clients,
     });
@@ -1102,6 +1108,38 @@ mod tests {
         assert!(mappers
             .iter()
             .any(|g| g["config"]["claim.name"] == GROUPS_CLAIM));
+    }
+
+    /// Seconds in a duration like 90s, 5m or 168h.
+    fn seconds(d: &str) -> u64 {
+        let (n, unit) = d.split_at(d.len() - 1);
+        let n: u64 = n.parse().unwrap();
+        n * match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            _ => panic!("{d:?} is not a duration"),
+        }
+    }
+
+    #[test]
+    fn leaving_the_admin_group_ends_console_access_within_minutes() {
+        // Groups are read again only when oauth2-proxy refreshes the
+        // session against login; without a refresh period, never before
+        // the cookie expires (168h by default).
+        let m = manifest();
+        let a = Answers::default();
+        let env = environment(&compose(&m, &a).unwrap(), "oauth2-proxy");
+        let refresh = seconds(&env["OAUTH2_PROXY_COOKIE_REFRESH"]);
+        let expire = env
+            .get("OAUTH2_PROXY_COOKIE_EXPIRE")
+            .map_or(168 * 3600, |e| seconds(e));
+        assert!(refresh > 0);
+        assert!(refresh <= 600, "{refresh}s is not minutes");
+        assert!(refresh < expire);
+        let r: serde_json::Value = serde_json::from_str(&realm(&m, &a)).unwrap();
+        assert_eq!(r["accessTokenLifespan"], ACCESS_TOKEN_LIFESPAN);
+        assert!(refresh <= ACCESS_TOKEN_LIFESPAN);
     }
 
     #[test]
