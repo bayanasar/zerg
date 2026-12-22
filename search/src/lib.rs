@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 
 pub mod access;
+pub mod api;
+pub mod catalog;
 pub mod config;
 pub mod engine;
 pub mod extract;
@@ -13,5 +15,8 @@ pub mod id;
 pub mod index;
 pub mod login;
 pub mod passage;
+pub mod search;
+pub mod service;
 pub mod source;
+pub mod sync;
 pub mod words;
