@@ -12,29 +12,32 @@
 #
 # Placeholders, filled from the answers when rendered:
 #   {{domain}}          the portal domain
-#   {{admin_group}}     the login realm's group of the people who run the
-#                       install (`admin_group` below)
 #   {{url:NAME}}        the public URL of route NAME, e.g. https://wiki.<domain>
-#   {{issuer}}          the login realm's issuer, as browsers see it
-#   {{realm_internal}}  the same realm, as other containers reach it, over HTTP
-#   {{realm_via_entry}} the same realm, reached through the entry over TLS,
-#                       for clients that take nothing else
+#   {{issuer}}          the login, as browsers reach it; its tokens name it so
+#   {{login_internal}}  the login, as other containers reach it, over HTTP
+#   {{entry_address}}   the entry's own address on the internal network
+#
+# People sign in once, at the login. A container with `oidc` is a client of
+# it: `zerg apply` registers it there, and gives the container the id and
+# the secret that the login made for it. Tokens name a person's roles in
+# the claim `roles`: `admin` for an administrator, nothing for the others.
 #
 # `memory` is the most a container may take. It is there so that one
 # service gone wrong is started again by itself, instead of taking the
 # machine and every other service down with it; it is well over what each
 # needs for a small team.
 #
+# `setup` is run in a container each time `zerg apply` runs, once it is
+# healthy; in the databases, before any other service starts.
+#
 # Images are the upstream's own (see THIRD-PARTY.md for each licence and
 # what passing an image on asks of us), pinned to an exact tag. `digest`
-# is filled in when the images are mirrored for an offline install.
+# is filled in when the images are mirrored for an offline install. The
+# login's image is not public; the answers name it (README.md, "The
+# login's image", says what it must hold).
 
 version: 1
 tier: base
-realm: zerg
-# Members of this group of the realm run the install: services that have
-# an administrator role give it to them, and no one else.
-admin_group: admins
 # The image the renderer uses for jobs it makes itself (setting the owner
 # of data directories). It needs sh, mkdir and chown.
 helper: caddy
@@ -42,9 +45,7 @@ helper: caddy
 secrets:
   - { name: step-ca-password, format: alnum, length: 32 }
   - { name: entry-cookie-secret, format: alnum, length: 32 }
-  - { name: entry-oidc-secret, format: alnum, length: 32 }
-  - { name: keycloak-admin-password, format: alnum, length: 24 }
-  - { name: keycloak-db-password, format: alnum, length: 32 }
+  - { name: login-db-password, format: alnum, length: 32 }
   - { name: postgres-password, format: alnum, length: 32 }
   - { name: valkey-password, format: alnum, length: 32 }
   - { name: rustfs-access-key, format: alnum, length: 20 }
@@ -52,12 +53,10 @@ secrets:
   - { name: wiki-app-key, format: laravel-key }
   - { name: wiki-db-password, format: alnum, length: 32 }
   - { name: wiki-db-root-password, format: alnum, length: 32 }
-  - { name: wiki-oidc-secret, format: alnum, length: 32 }
   - { name: office-jwt-secret, format: alnum, length: 32 }
   - { name: search-master-key, format: alnum, length: 32 }
   - { name: grafana-admin-password, format: alnum, length: 24 }
   - { name: grafana-db-password, format: alnum, length: 32 }
-  - { name: metrics-oidc-secret, format: alnum, length: 32 }
   - { name: restic-password, format: alnum, length: 32 }
 
 services:
@@ -127,32 +126,29 @@ services:
           OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
           OAUTH2_PROXY_PROVIDER: oidc
           OAUTH2_PROXY_PROVIDER_DISPLAY_NAME: Zerg
-          OAUTH2_PROXY_CLIENT_ID: entry
           OAUTH2_PROXY_OIDC_ISSUER_URL: "{{issuer}}"
           # The browser goes to the public login; tokens and keys are
           # fetched on the internal network.
           OAUTH2_PROXY_SKIP_OIDC_DISCOVERY: "true"
-          OAUTH2_PROXY_LOGIN_URL: "{{issuer}}/protocol/openid-connect/auth"
-          OAUTH2_PROXY_REDEEM_URL: "{{realm_internal}}/protocol/openid-connect/token"
-          OAUTH2_PROXY_OIDC_JWKS_URL: "{{realm_internal}}/protocol/openid-connect/certs"
+          OAUTH2_PROXY_LOGIN_URL: "{{issuer}}/api/oauth/authorize"
+          OAUTH2_PROXY_REDEEM_URL: "{{login_internal}}/api/oauth/token"
+          OAUTH2_PROXY_OIDC_JWKS_URL: "{{login_internal}}/api/oauth/jwks"
           OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
           # Every route behind forward_auth is an administrator's console
-          # (objects, gateway): only the realm's admin group gets past,
-          # named in the ID token's groups claim. A signed-in person
-          # outside it is refused. The group is the check, so any e-mail
-          # domain is taken.
-          OAUTH2_PROXY_ALLOWED_GROUPS: "{{admin_group}}"
-          OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
+          # (objects, gateway): only a person the login gives the role
+          # admin gets past. oauth2-proxy calls what it compares groups.
+          # The role is the check, so any e-mail domain is taken.
+          OAUTH2_PROXY_ALLOWED_GROUPS: admin
+          OAUTH2_PROXY_OIDC_GROUPS_CLAIM: roles
           # A session older than this is refreshed against login on its
-          # next request, and the groups claim read again: someone taken
-          # out of the group, disabled or signed out in login loses the
-          # consoles within minutes, not when the cookie expires. No
-          # longer than the realm's access token lifespan.
+          # next request, and the roles read again: someone who is no
+          # longer an administrator, or whose account is closed, loses the
+          # consoles within minutes, not when the cookie expires. Shorter
+          # than the login's access tokens live (10 minutes).
           OAUTH2_PROXY_COOKIE_REFRESH: 5m
           OAUTH2_PROXY_EMAIL_DOMAINS: "*"
           # Said outright: with allowed groups, oauth2-proxy would also ask
-          # for a scope named groups, which the realm does not have and
-          # refuses. The claim comes from the client's own mapper.
+          # for a scope named groups, which is a person's departments.
           OAUTH2_PROXY_SCOPE: openid email profile
           # No cookie domain: the session cookie stays on the host that
           # set it, so services that do not sign in through here (wiki,
@@ -160,58 +156,119 @@ services:
           # signs in once, through login's own session.
           OAUTH2_PROXY_WHITELIST_DOMAINS: ".{{domain}}:*"
           OAUTH2_PROXY_COOKIE_SECURE: "true"
+          # What a request says of where it came from is believed from the
+          # entry, and from no one else on the internal network.
           OAUTH2_PROXY_REVERSE_PROXY: "true"
+          OAUTH2_PROXY_TRUSTED_PROXY_IPS: "{{entry_address}}"
           OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
           OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
           OAUTH2_PROXY_SESSION_STORE_TYPE: redis
           OAUTH2_PROXY_REDIS_CONNECTION_URL: redis://valkey:6379
         secret_env:
-          OAUTH2_PROXY_CLIENT_SECRET: entry-oidc-secret
           OAUTH2_PROXY_COOKIE_SECRET: entry-cookie-secret
           OAUTH2_PROXY_REDIS_PASSWORD: valkey-password
-        oidc: { client: entry, secret: entry-oidc-secret, callback: /oauth2/callback, groups: true }
+        oidc:
+          key: entry
+          name: Consoles
+          callback: /oauth2/callback
+          id_env: OAUTH2_PROXY_CLIENT_ID
+          secret_env: OAUTH2_PROXY_CLIENT_SECRET
         health:
           test: [wget, -q, -O, /dev/null, "http://127.0.0.1:4180/ping"]
         depends_on: [valkey]
 
   # ----------------------------------------------------------------- login
   - name: login
-    component: Keycloak
+    component: Lair
+    note: >-
+      Zerg's own login. It is not open source and its image is not public:
+      setup asks for the name of the one you were given.
     containers:
-      - name: keycloak
+      - name: lair
         role: login
-        image: quay.io/keycloak/keycloak
-        tag: "26.8.3"
-        digest: null
-        licence: Apache-2.0
-        memory: 2g
-        ports: { http: 8080, management: 9000 }
-        command: [start, --import-realm]
+        licence: LicenseRef-Zerg-Lair
+        memory: 1g
+        ports: { http: 8640 }
+        user: "8640:8640"
+        entrypoint: [lair]
+        command: [serve]
         env:
-          KC_HOSTNAME: "{{url:login}}"
-          KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
-          KC_HTTP_ENABLED: "true"
-          KC_PROXY_HEADERS: xforwarded
-          KC_HEALTH_ENABLED: "true"
-          KC_DB: postgres
-          KC_DB_URL_HOST: postgres
-          KC_DB_URL_DATABASE: keycloak
-          KC_DB_USERNAME: keycloak
-          KC_BOOTSTRAP_ADMIN_USERNAME: admin
+          LAIR_LISTEN: 0.0.0.0:8640
+          LAIR_PUBLIC_URL: "{{issuer}}"
+          LAIR_DATABASE_URL: postgres://lair@postgres:5432/lair
+          # What its signing keys and the services' tokens in the database
+          # are sealed with. Made by the first `zerg apply`, and never
+          # written over: without it the database opens nothing.
+          LAIR_KEY_FILE: /var/lib/lair/master.key
+          LAIR_BLOB_DIR: /var/lib/lair/blobs
+          LAIR_APP_DIR: /opt/lair/app
+          LAIR_BEHIND_PROXY: "{{entry_address}}"
         secret_env:
-          KC_DB_PASSWORD: keycloak-db-password
-          KC_BOOTSTRAP_ADMIN_PASSWORD: keycloak-admin-password
-        database: { name: keycloak, password: keycloak-db-password }
+          PGPASSWORD: login-db-password
+        database: { name: lair, password: login-db-password }
         mounts:
-          - { file: realm.json, at: /opt/keycloak/data/import/realm.json }
-        # Keycloak is the login: people sign in to it directly.
-        route: { host: login, port: http, login: own, why: "the realm's own login page" }
+          - { data: lair, at: /var/lib/lair, owner: "8640:8640" }
+        route:
+          host: login
+          port: http
+          login: own
+          why: it is the login
+          home: /login
         health:
-          # The image has bash but no HTTP client. Ready answers 200; the
-          # body says UP for parts even while the whole is still down.
-          test: [bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
-          start_period: 120s
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:8640/.well-known/openid-configuration"]
+        # It finishes what it is doing on this signal only.
+        stop: { signal: SIGINT, grace: 30s }
+        depends_on: [postgres, lair-migrate]
+
+      - name: lair-migrate
+        kind: job
+        image_of: lair
+        licence: LicenseRef-Zerg-Lair
+        memory: 512m
+        user: "8640:8640"
+        entrypoint: [lair]
+        command: [migrate]
+        env:
+          LAIR_DATABASE_URL: postgres://lair@postgres:5432/lair
+        secret_env:
+          PGPASSWORD: login-db-password
         depends_on: [postgres]
+
+      # Tells the login of its organisation, its first administrator and
+      # its services. `zerg apply` gives it on standard input one line of
+      # JSON, and then a line for each service whose sessions the login may
+      # end: its key and a token. They are files only here, in memory, and
+      # gone with the container. The answer on standard output holds the
+      # services' secrets; `zerg apply` alone reads it.
+      - name: lair-apply
+        kind: task
+        role: login_setup
+        image_of: lair
+        licence: LicenseRef-Zerg-Lair
+        memory: 512m
+        user: "8640:8640"
+        entrypoint:
+          - sh
+          - -c
+          - |
+            set -eu
+            umask 077
+            IFS= read -r services
+            printf '%s\n' "$services" > /run/zerg/services.json
+            while read -r key token; do
+              printf '%s' "$token" > "/run/zerg/$key"
+            done
+            exec lair apply /run/zerg/services.json "$@"
+          - lair-apply
+        env:
+          LAIR_PUBLIC_URL: "{{issuer}}"
+          LAIR_DATABASE_URL: postgres://lair@postgres:5432/lair
+        secret_env:
+          PGPASSWORD: login-db-password
+        tmpfs: ["/run/zerg:mode=0700,uid=8640,gid=8640"]
+        mounts:
+          - { data: lair, at: /var/lib/lair, owner: "8640:8640" }
+        depends_on: [postgres, lair-migrate]
 
   # -------------------------------------------------------------- database
   - name: database
@@ -232,7 +289,9 @@ services:
           POSTGRES_PASSWORD: postgres-password
         mounts:
           - { data: pg, at: /var/lib/postgresql }
-          - { file: init-databases.sh, at: /docker-entrypoint-initdb.d/10-databases.sh }
+          - { file: databases.sh, at: /zerg/databases.sh }
+        # A database for each container below that asks for one.
+        setup: [sh, /zerg/databases.sh]
         health:
           # Over TCP: while first set up, PostgreSQL answers on its socket only.
           test: [pg_isready, -h, 127.0.0.1, -U, postgres]
@@ -288,7 +347,11 @@ services:
         mounts:
           - { data: rustfs, at: /data, owner: "10001:10001" }
         # The S3 API stays internal; the console is reached behind login.
-        route: { host: objects, port: console, login: forward_auth, home: /rustfs/console/ }
+        route:
+          host: objects
+          port: console
+          login: forward_auth
+          home: /rustfs/console/
         health:
           test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:9000/health"]
 
@@ -319,60 +382,196 @@ services:
           AUTH_AUTO_INITIATE: "true"
           OIDC_NAME: Zerg
           OIDC_DISPLAY_NAME_CLAIMS: name
-          OIDC_CLIENT_ID: wiki
           OIDC_ISSUER: "{{issuer}}"
-          # Endpoints given, not discovered: the browser uses the public
-          # login; BookStack redeems codes inside, through the entry (it
-          # takes only https), trusting the install's CA.
-          OIDC_ISSUER_DISCOVER: "false"
-          OIDC_AUTH_ENDPOINT: "{{issuer}}/protocol/openid-connect/auth"
-          OIDC_TOKEN_ENDPOINT: "{{realm_via_entry}}/protocol/openid-connect/token"
-          OIDC_END_SESSION_ENDPOINT: "{{issuer}}/protocol/openid-connect/logout"
-          OIDC_PUBLIC_KEY: file:///login-key/login.pem
+          # The login says where its endpoints are and which keys it signs
+          # with now; it changes those by itself. BookStack takes only
+          # https here, so it asks through the entry, trusting the
+          # install's CA.
+          OIDC_ISSUER_DISCOVER: "true"
+          # Signing out of the wiki signs out of the login too.
+          OIDC_END_SESSION_ENDPOINT: "true"
+          # The login's role admin gives BookStack's role Admin. What takes
+          # it away again is functions.php below: the setting for that
+          # would also take every role given in BookStack itself.
+          OIDC_USER_TO_GROUPS: "true"
+          OIDC_GROUPS_CLAIM: roles
+          OIDC_REMOVE_FROM_GROUPS: "false"
+          # The login's own theme for BookStack, which lets it end the
+          # sessions of a person whose account is closed.
+          APP_THEME: lair
         secret_env:
           APP_KEY: wiki-app-key
           DB_PASSWORD: wiki-db-password
-          OIDC_CLIENT_SECRET: wiki-oidc-secret
-        oidc: { client: wiki, secret: wiki-oidc-secret, callback: /oidc/callback }
-        # PHP checks TLS against the system's bundle: the install's CA is
-        # added to it, then the image's own init runs as usual.
-        entrypoint: [sh, -c]
-        command:
-          - |
-            bundle=/etc/ssl/certs/ca-certificates.crt
-            grep -q "$(sed -n 2p /zerg-ca/root_ca.crt)" "$bundle" || cat /zerg-ca/root_ca.crt >> "$bundle"
-            exec /init
-        mounts:
-          - { data: bookstack, at: /config }
-          - { data: login-key, at: /login-key, read_only: true }
-          - { data: ca/certs, service: entry, at: /zerg-ca, read_only: true }
-        route: { host: wiki, port: http, login: oidc }
-        health:
-          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1/status"]
-          start_period: 120s
-        depends_on: [mariadb, wiki-login-key, caddy]
+        oidc:
+          key: wiki
+          name: Wiki
+          kind: bookstack
+          callback: /oidc/callback
+          # Where BookStack asks the login to send people once signed out.
+          after_logout: ["/login?prevent_auto_init=true"]
+          id_env: OIDC_CLIENT_ID
+          secret_env: OIDC_CLIENT_SECRET
+          hook:
+            url: http://bookstack
+            command: [s6-setuidgid, abc, php, /zerg/zerg.php, token]
+        files:
+          bookstack-module.json: |
+            {
+              "name": "Zerg",
+              "description": "Administrators of the wiki are the login's administrators.",
+              "version": "1.0.0"
+            }
+          functions.php: |
+            <?php
 
-      # BookStack checks login's signatures against a key file. This job
-      # copies the realm's public key there once login is up.
-      - name: wiki-login-key
-        kind: job
-        image: docker.io/library/caddy
-        tag: "2.11.9"
-        digest: null
-        licence: Apache-2.0
-        memory: 128m
+            use BookStack\Facades\Theme;
+            use BookStack\Theming\ThemeEvents;
+            use BookStack\Users\Models\Role;
+
+            // A person who signs in with the role admin becomes an Admin
+            // here. This takes that role away from one who signs in without
+            // it, and leaves the roles they were given in BookStack itself.
+            Theme::listen(ThemeEvents::AUTH_LOGIN, function (string $method, $user) {
+                if ($method !== 'oidc') {
+                    return;
+                }
+                // The token BookStack has just checked and kept.
+                $parts = explode('.', (string) session()->get('oidc_id_token'));
+                $claims = json_decode((string) base64_decode(strtr($parts[1] ?? '', '-_', '+/')), true);
+                if (!in_array('admin', $claims['roles'] ?? [], true)) {
+                    $user->roles()->detach(Role::getSystemRole('admin')->id);
+                }
+            });
+          zerg.php: |
+            <?php
+
+            // setup    what a new wiki needs before people use it
+            // token    a new API token for the login, printed as
+            //          {"token": "id:secret"}: with it the login ends the
+            //          sessions of a person whose account is closed. One
+            //          printed before stops working.
+
+            use BookStack\Api\ApiToken;
+            use BookStack\Permissions\PermissionsRepo;
+            use BookStack\Users\Models\Role;
+            use BookStack\Users\Models\User;
+            use Illuminate\Support\Facades\DB;
+            use Illuminate\Support\Facades\Hash;
+            use Illuminate\Support\Str;
+
+            function setup(): void
+            {
+                // Without a default role a new person sees an empty wiki.
+                // Administrators can choose another in its settings.
+                if (!setting('registration-role')) {
+                    $viewer = Role::query()->where('display_name', '=', 'Viewer')->firstOrFail();
+                    setting()->put('registration-role', strval($viewer->id));
+                }
+                // A new wiki has an administrator whose password everyone
+                // knows. No one signs in with a password here; should that
+                // change, they cannot with this one.
+                $first = User::query()->where('email', '=', 'admin@admin.com')->first();
+                if ($first && Hash::check('password', $first->password)) {
+                    $first->forceFill(['password' => Hash::make(Str::random(64))])->save();
+                }
+            }
+
+            // The token belongs to an account kept for the login, which no
+            // one can sign in to, and which may do that and nothing else.
+            function token(): string
+            {
+                $name = 'Login (kept by Zerg)';
+                $role = Role::query()->where('external_auth_id', '=', 'zerg-login')->first()
+                    ?? app(PermissionsRepo::class)->saveNewRole([
+                        'display_name' => $name,
+                        'description' => 'Lets the login end the sessions of a closed account.',
+                        'external_auth_id' => 'zerg-login',
+                        'permissions' => ['access-api', 'users-manage'],
+                    ]);
+                $user = User::query()->where('external_auth_id', '=', 'zerg-login')->first();
+                if (!$user) {
+                    $user = new User();
+                    $user->forceFill([
+                        'name' => $name,
+                        'slug' => 'zerg-login',
+                        'email' => 'zerg-login@localhost',
+                        'password' => Hash::make(Str::random(64)),
+                        'external_auth_id' => 'zerg-login',
+                        'email_confirmed' => true,
+                    ])->save();
+                }
+                $user->roles()->sync([$role->id]);
+                if (!$user->can('access-api') || !$user->can('users-manage')) {
+                    throw new RuntimeException("the role \"$name\" does not have its permissions");
+                }
+                ApiToken::query()->where('user_id', '=', $user->id)->delete();
+                $secret = Str::random(32);
+                $token = new ApiToken();
+                $token->forceFill([
+                    'name' => $name,
+                    'token_id' => Str::random(32),
+                    'secret' => Hash::make($secret),
+                    'user_id' => $user->id,
+                    'expires_at' => ApiToken::defaultExpiry(),
+                ])->save();
+                return $token->token_id . ':' . $secret;
+            }
+
+            try {
+                chdir('/app/www');
+                require 'vendor/autoload.php';
+                $app = require 'bootstrap/app.php';
+                $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                match ($argv[1] ?? '') {
+                    'setup' => DB::transaction(setup(...)),
+                    'token' => print(json_encode(['token' => DB::transaction(token(...))]) . "\n"),
+                };
+            } catch (Throwable $e) {
+                fwrite(STDERR, $e->getMessage() . "\n");
+                exit(1);
+            }
+        # PHP checks TLS against the system's bundle, so the install's CA is
+        # added to it. The themes are put where BookStack looks for them.
+        # Then the image's own init runs as usual.
         entrypoint: [sh, -c]
         command:
           - |
             set -eu
-            wget -q -O /tmp/realm.json "{{realm_internal}}"
-            key=$(sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p' /tmp/realm.json)
-            test -n "$key"
-            { echo '-----BEGIN PUBLIC KEY-----'; echo "$key" | fold -w 64; echo '-----END PUBLIC KEY-----'; } > /login-key/login.pem.new
-            mv /login-key/login.pem.new /login-key/login.pem
+            bundle=/etc/ssl/certs/ca-certificates.crt
+            grep -q "$(sed -n 2p /zerg-ca/root_ca.crt)" "$bundle" || cat /zerg-ca/root_ca.crt >> "$bundle"
+            theme=/config/www/themes/lair
+            mkdir -p "$theme/modules/zerg"
+            cp /login-theme/functions.php "$theme/"
+            cp /zerg/bookstack-module.json /zerg/functions.php "$theme/modules/zerg/"
+            exec /init
         mounts:
-          - { data: login-key, at: /login-key }
-        depends_on: [keycloak]
+          - { data: bookstack, at: /config }
+          - { data: login-theme, at: /login-theme, read_only: true }
+          - { data: ca/certs, service: entry, at: /zerg-ca, read_only: true }
+          - { file: bookstack-module.json, at: /zerg/bookstack-module.json }
+          - { file: functions.php, at: /zerg/functions.php }
+          - { file: zerg.php, at: /zerg/zerg.php }
+        setup: [s6-setuidgid, abc, php, /zerg/zerg.php, setup]
+        route:
+          host: wiki
+          port: http
+          login: oidc
+        health:
+          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1/status"]
+          start_period: 120s
+        depends_on: [mariadb, wiki-login-theme, caddy]
+
+      # The login brings its theme for BookStack in its own image.
+      - name: wiki-login-theme
+        kind: job
+        image_of: lair
+        licence: LicenseRef-Zerg-Lair
+        memory: 128m
+        user: "0:0"
+        entrypoint: [cp]
+        command: [/opt/lair/services/bookstack/functions.php, /login-theme/functions.php]
+        mounts:
+          - { data: login-theme, at: /login-theme }
 
       - name: mariadb
         image: docker.io/library/mariadb
@@ -443,7 +642,10 @@ services:
           - { data: higress, at: /data }
         # The model API (port 8080) stays internal, for the other services;
         # the console is reached behind login.
-        route: { host: gateway, port: console, login: forward_auth }
+        route:
+          host: gateway
+          port: console
+          login: forward_auth
         health:
           test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:8001/"]
           start_period: 120s
@@ -515,29 +717,36 @@ services:
           GF_AUTH_OAUTH_AUTO_LOGIN: "true"
           GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
           GF_AUTH_GENERIC_OAUTH_NAME: Zerg
-          GF_AUTH_GENERIC_OAUTH_CLIENT_ID: metrics
           GF_AUTH_GENERIC_OAUTH_SCOPES: openid email profile
           GF_AUTH_GENERIC_OAUTH_USE_PKCE: "true"
           GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
-          GF_AUTH_GENERIC_OAUTH_AUTH_URL: "{{issuer}}/protocol/openid-connect/auth"
-          GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "{{realm_internal}}/protocol/openid-connect/token"
-          GF_AUTH_GENERIC_OAUTH_API_URL: "{{realm_internal}}/protocol/openid-connect/userinfo"
-          # Members of the realm's admin group administer Grafana, the
-          # server as well as its dashboards; everyone else views. Set
-          # again at every sign-in, so leaving the group takes it away. A
-          # person in no group may have no groups claim at all: it is read
-          # as an empty list then.
-          GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*] || `[]`, '{{admin_group}}') && 'GrafanaAdmin' || 'Viewer'"
+          GF_AUTH_GENERIC_OAUTH_AUTH_URL: "{{issuer}}/api/oauth/authorize"
+          GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "{{login_internal}}/api/oauth/token"
+          GF_AUTH_GENERIC_OAUTH_API_URL: "{{login_internal}}/api/oauth/userinfo"
+          # An administrator of the login administers Grafana, the server as
+          # well as its dashboards; everyone else views. Set again at every
+          # sign-in, and every sign-in ends after a day.
+          GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(roles[*] || `[]`, 'admin') && 'GrafanaAdmin' || 'Viewer'"
           GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN: "true"
-          GF_AUTH_SIGNOUT_REDIRECT_URL: "{{issuer}}/protocol/openid-connect/logout"
+          GF_AUTH_LOGIN_MAXIMUM_LIFETIME_DURATION: 1d
+          # The login refuses to refresh a closed account's tokens, which
+          # live 10 minutes: Grafana signs that person out then.
+          GF_AUTH_GENERIC_OAUTH_USE_REFRESH_TOKEN: "true"
+          # Signing out of Grafana signs out of the login too.
+          GF_AUTH_SIGNOUT_REDIRECT_URL: "{{issuer}}/api/oauth/end_session?post_logout_redirect_uri={{url:metrics}}/login"
         # The local admin stays, as the way in when login is down: its
         # form is at /login?disableAutoLogin.
         secret_env:
           GF_SECURITY_ADMIN_PASSWORD: grafana-admin-password
           GF_DATABASE_PASSWORD: grafana-db-password
-          GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: metrics-oidc-secret
         database: { name: grafana, password: grafana-db-password }
-        oidc: { client: metrics, secret: metrics-oidc-secret, callback: /login/generic_oauth, groups: true }
+        oidc:
+          key: metrics
+          name: Metrics
+          callback: /login/generic_oauth
+          after_logout: [/login]
+          id_env: GF_AUTH_GENERIC_OAUTH_CLIENT_ID
+          secret_env: GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET
         files:
           datasources.yaml: |
             apiVersion: 1
@@ -550,7 +759,10 @@ services:
         mounts:
           - { data: grafana, at: /var/lib/grafana, owner: "472:0" }
           - { file: datasources.yaml, at: /etc/grafana/provisioning/datasources/zerg.yaml }
-        route: { host: metrics, port: http, login: oidc }
+        route:
+          host: metrics
+          port: http
+          login: oidc
         health:
           test: [wget, -q, -O, /dev/null, "http://127.0.0.1:3000/api/health"]
           start_period: 60s

@@ -10,3 +10,5 @@ backup_dir: /srv/zerg-backup
 model_provider: none
 office: false
 windows_landing: auto
+images:
+  lair: registry.example.com/lair:1.0

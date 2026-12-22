@@ -244,6 +244,23 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
         add(Level::Blocker, "containers", why);
     }
 
+    // What only a person can answer.
+    let manifest = Manifest::base();
+    if answers.organisation.is_none() || answers.first_admin.is_none() {
+        add(
+            Level::Blocker,
+            "answers",
+            "the login needs the organisation's name and its first administrator: `zerg setup` asks for them".into(),
+        );
+    }
+    for container in manifest.images_missing(answers) {
+        add(
+            Level::Blocker,
+            "answers",
+            format!("no image is named for {container}: `zerg setup` asks for it"),
+        );
+    }
+
     match facts.time.synchronized {
         Some(true) => {}
         Some(false) => add(
@@ -303,7 +320,6 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
     }
 
     // What the services are: the base tier's manifest, as `render` reads it.
-    let manifest = Manifest::base();
     let mut base: Vec<_> = manifest
         .services
         .iter()
@@ -488,6 +504,21 @@ impl Plan {
         serde_norway::to_string(self).expect("plan serialises")
     }
 
+    /// What stands in the way, and what to know, for a person to read.
+    pub fn concerns(&self) -> String {
+        self.findings
+            .iter()
+            .map(|f| {
+                let tag = match f.level {
+                    Level::Blocker => "BLOCKER",
+                    Level::Warning => "warning",
+                    Level::Note => "note",
+                };
+                format!("  {tag:<7} {}: {}\n", f.check, f.message)
+            })
+            .collect()
+    }
+
     /// A summary for a person to read.
     pub fn summary(&self) -> String {
         let mut s = String::new();
@@ -500,14 +531,7 @@ impl Plan {
         } else {
             "Not ready: blockers below.\n"
         };
-        for f in &self.findings {
-            let tag = match f.level {
-                Level::Blocker => "BLOCKER",
-                Level::Warning => "warning",
-                Level::Note => "note",
-            };
-            s += &format!("  {tag:<7} {}: {}\n", f.check, f.message);
-        }
+        s += &self.concerns();
         s += "Would install:\n";
         for p in &self.changes.packages {
             s += &format!("  {p}\n");
@@ -604,6 +628,12 @@ mod tests {
     fn answers() -> Answers {
         Answers {
             backup_dir: "/backup/zerg".into(),
+            organisation: Some("Acme".into()),
+            first_admin: Some(crate::answers::FirstAdmin {
+                name: "Wang Fang".into(),
+                address: "wang.fang@acme.com".into(),
+            }),
+            images: BTreeMap::from([("lair".into(), "registry.example.com/lair:1.0".into())]),
             ..Answers::default()
         }
     }
@@ -695,6 +725,24 @@ mod tests {
         assert_eq!(version("27"), Some((27, 0)));
         assert!(version("2.9.0") < Some(MIN_COMPOSE));
         assert_eq!(version("dev"), None);
+    }
+
+    #[test]
+    fn what_only_a_person_can_answer_blocks_until_it_is_answered() {
+        let missing = |edit: fn(&mut Answers)| {
+            let mut a = answers();
+            edit(&mut a);
+            let p = plan(&linux(), &a).unwrap();
+            assert!(!p.ready);
+            p.findings
+                .into_iter()
+                .filter(|f| f.level == Level::Blocker)
+                .map(|f| f.message)
+                .collect::<String>()
+        };
+        assert!(missing(|a| a.organisation = None).contains("`zerg setup` asks"));
+        assert!(missing(|a| a.first_admin = None).contains("first administrator"));
+        assert!(missing(|a| a.images.clear()).contains("no image is named for lair"));
     }
 
     #[test]

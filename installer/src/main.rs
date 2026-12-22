@@ -11,9 +11,11 @@ mod answers;
 mod facts;
 mod files;
 mod manifest;
+mod network;
 mod plan;
 mod probe;
 mod render;
+mod secrets;
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,6 +27,7 @@ use clap::{Parser, Subcommand};
 use answers::{Answers, Asking};
 use facts::Facts;
 use manifest::Manifest;
+use network::Subnet;
 
 /// Exit codes: 0 done; 1 failed; 3 not in this version; 4 a plan was made
 /// and something blocks the install.
@@ -128,18 +131,15 @@ fn run(cmd: Cmd) -> Result<u8, String> {
                 None => Manifest::base(),
             };
             let answers = Answers::from_yaml(&read(&answers)?)?;
-            let r = render::render_to(&out, &manifest, &answers)?;
+            let r = render::render_to(&out, &manifest, &answers, Subnet::DEFAULT)?;
             eprintln!(
-                "Rendered {} services ({} containers) into {}: {} files, {} changed; {} secrets made, {} kept.\n\
-                 Start them with: docker compose --project-directory {} up -d",
+                "Rendered {} services ({} containers) into {}: {} files, {} changed, and {} secrets made.",
                 r.services.len(),
                 r.containers,
                 out.display(),
                 r.files,
                 r.files_changed,
-                r.secrets_made,
-                r.secrets_kept,
-                out.display()
+                r.secrets_made
             );
             Ok(0)
         }
@@ -161,7 +161,10 @@ fn run(cmd: Cmd) -> Result<u8, String> {
                 &Asking {
                     windows: facts.os.family == "windows",
                     taken: facts.listening_tcp.clone(),
-                    image_of: None,
+                    image_of: Manifest::base()
+                        .images_missing(&Answers::default())
+                        .next()
+                        .map(str::to_string),
                 },
                 before,
             )

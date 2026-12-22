@@ -11,8 +11,10 @@ What is here now:
 
 - `stack/base.yaml`: the base tier, every service it runs, in Zerg's own
   manifest format: the entry (Caddy, with certificates from step-ca and
-  oauth2-proxy for services with no login of their own), login (Keycloak,
-  realm `zerg`), database (PostgreSQL), cache (Valkey), objects (RustFS),
+  oauth2-proxy for services with no login of their own), login (Lair, Zerg's
+  own, from an image that the answers name: it is not open source, and no
+  public registry has it), database (PostgreSQL), cache (Valkey), objects
+  (RustFS),
   wiki (BookStack and its MariaDB), office (ONLYOFFICE Docs, only when
   answered `office: true`), gateway (Higress, when a model provider is
   chosen), search (Meilisearch community edition, only when answered
@@ -35,8 +37,8 @@ What is here now:
     and `plan.yaml`. Its answers file is the one `plan --answers` reads.
   - `zerg render --answers answers.yaml --out DIR` writes what the services
     run from, and runs nothing: a Compose project (`compose.yaml`, the
-    same bytes for the same answers), the entry's `Caddyfile`, the login
-    realm, and random secrets made on this machine (`secrets/`, kept on
+    same bytes for the same answers), the entry's `Caddyfile`, and
+    random secrets made on this machine (`secrets/`, kept on
     every later render). `--manifest FILE` takes another manifest than
     the built-in one. It refuses to run on Windows, where the
     secrets would lack the Unix permissions that are their only
@@ -49,34 +51,10 @@ What is here now:
 
 ## Bringing up the base tier
 
-On a Linux machine with Docker and Compose v2, as a user who may run
-them:
-
-```
-cargo run --bin zerg -- render --answers answers.yaml --out /srv/zerg-run
-docker compose --project-directory /srv/zerg-run up -d
-docker compose --project-directory /srv/zerg-run ps
-```
-
-Every service reports healthy within a few minutes. Then:
-
-- Point `*.<portal_domain>` at the machine in the company's DNS: people
-  open `https://wiki.<portal_domain>`, `metrics.`, `objects.` and
-  `login.` (and `office.` when it is on).
-- Have browsers trust the install's certificate authority:
-  `<data_dir>/entry/ca/certs/root_ca.crt`.
-- Sign in to `https://login.<portal_domain>/admin` as `admin`, with the
-  password in `secrets/keycloak-admin-password`, and add people to the
-  `zerg` realm (or connect the company's directory there). Everything
-  else signs them in through it.
-- Put the people who run the install in the realm's `admins` group
-  (Groups, then Members). The group starts empty, and only its members
-  get into the object storage console (`objects.`) and the model
-  gateway's console: anyone else who signs in is refused there. They
-  are Grafana's administrators too (`metrics.`), where everyone else
-  may only look. Grafana's own `admin`, with the password in
-  `secrets/grafana-admin-password`, is kept for when login is down:
-  its form is at `https://metrics.<portal_domain>/login?disableAutoLogin`.
+`render` writes all that the services run from, but for one thing: the login
+makes the id and the secret of each service that signs people in through it,
+and its own master key, when it is set up. That is `zerg apply`'s, which is
+not in this version yet; until it is, the login does not start.
 
 `secrets/` and `env/` are readable by their owner only and hold every
 password of the install: keep them with the backups. To try the tier on
@@ -88,18 +66,6 @@ entry:
   http_port: 18080
   https_port: 18443
 ```
-
-## Known limits
-
-- The wiki checks sign-ins against login's public key, copied once when
-  the stack starts. After a new signing key is made in the `zerg` realm
-  (Realm settings, Keys), the wiki refuses every sign-in until the key is
-  copied again:
-
-  ```
-  docker compose --project-directory /srv/zerg-run run --rm wiki-login-key
-  docker compose --project-directory /srv/zerg-run restart bookstack
-  ```
 
 ## Build
 

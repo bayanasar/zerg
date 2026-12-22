@@ -10,14 +10,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::answers::{Answers, Provider};
+use crate::network::Subnet;
 
 pub const MANIFEST_VERSION: u32 = 1;
 
 /// The base tier's manifest, as shipped.
 pub const BASE: &str = include_str!("../../stack/base.yaml");
+
+/// The login's setting that names the file of its master key.
+pub const LOGIN_KEY_FILE: &str = "LAIR_KEY_FILE";
 
 /// Names the renderer gives to things it makes itself.
 pub const RESERVED: [&str; 1] = ["prepare"];
@@ -27,18 +31,13 @@ pub const RESERVED: [&str; 1] = ["prepare"];
 pub struct Manifest {
     pub version: u32,
     pub tier: String,
-    /// The login realm every service signs people in through.
-    pub realm: String,
-    /// The realm's group of the people who run the install. Services that
-    /// have an administrator role give it to this group's members.
-    pub admin_group: String,
     /// The container whose image runs jobs the renderer makes itself.
     pub helper: String,
     pub secrets: Vec<Secret>,
     pub services: Vec<Service>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     pub name: String,
@@ -48,7 +47,7 @@ pub struct Secret {
     pub length: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretFormat {
     /// Letters and digits.
@@ -90,10 +89,16 @@ pub struct Container {
     pub kind: Kind,
     #[serde(default)]
     pub role: Option<Role>,
-    /// The repository, with its registry: `docker.io/library/caddy`.
-    pub image: String,
+    /// The repository, with its registry: `docker.io/library/caddy`. With
+    /// neither this nor `image_of`, only the answers can name the image.
+    #[serde(default)]
+    pub image: Option<String>,
     /// An exact version tag; never `latest`.
-    pub tag: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Another container, whose image this one runs too.
+    #[serde(default)]
+    pub image_of: Option<String>,
     /// `sha256:…`, filled when images are mirrored.
     #[serde(default)]
     pub digest: Option<String>,
@@ -125,13 +130,17 @@ pub struct Container {
     pub tls: Option<Tls>,
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    /// Directories kept in memory only, as `/run/x`, or with what mount
+    /// takes after a colon: `/run/x:mode=700`.
+    #[serde(default)]
+    pub tmpfs: Vec<String>,
     /// Files rendered from the manifest (placeholders filled), by name.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     /// A PostgreSQL database of its own, made by the database container.
     #[serde(default)]
     pub database: Option<DatabaseUse>,
-    /// An OpenID Connect client of its own in the login realm.
+    /// An OpenID Connect client of its own at the login.
     #[serde(default)]
     pub oidc: Option<Oidc>,
     /// How people reach it through the entry, and how they log in.
@@ -139,6 +148,11 @@ pub struct Container {
     pub route: Option<Route>,
     #[serde(default)]
     pub health: Option<Health>,
+    /// A command the installer runs in it once it is healthy, and again at
+    /// every run, so it does only what is not done yet. In a container that
+    /// is no client of the login, before the login is set up.
+    #[serde(default)]
+    pub setup: Option<Vec<String>>,
     /// The most memory it may take, as `512m` or `2g`. Past it the
     /// container is stopped and started again, not the machine.
     pub memory: String,
@@ -156,6 +170,9 @@ pub enum Kind {
     Service,
     /// Runs once to the end; what depends on it waits for it to succeed.
     Job,
+    /// Runs only when the installer runs it, and what it prints is for the
+    /// installer: the engine keeps none of it.
+    Task,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -163,22 +180,25 @@ pub enum Kind {
 pub enum Role {
     /// The reverse proxy; the renderer writes its `Caddyfile`.
     Entry,
-    /// The identity provider; the renderer writes its `realm.json`.
+    /// The identity provider. It keeps `LAIR_KEY_FILE`, without which its
+    /// database opens nothing.
     Login,
+    /// The task that sets the login up: it reads what the installer gives
+    /// it on standard input, and answers on standard output.
+    LoginSetup,
     /// What the entry asks before routes marked `forward_auth`.
     ForwardAuth,
-    /// PostgreSQL; the renderer writes its `init-databases.sh`.
+    /// PostgreSQL; the renderer writes its `databases.sh`.
     Database,
 }
 
 impl Role {
-    /// The file the renderer writes for a container of this role.
-    pub fn generated_file(self) -> Option<&'static str> {
+    /// The files the renderer writes for a container of this role.
+    pub fn generated_files(self) -> &'static [&'static str] {
         match self {
-            Role::Entry => Some("Caddyfile"),
-            Role::Login => Some("realm.json"),
-            Role::Database => Some("init-databases.sh"),
-            Role::ForwardAuth => None,
+            Role::Entry => &["Caddyfile"],
+            Role::Database => &["databases.sh"],
+            Role::Login | Role::LoginSetup | Role::ForwardAuth => &[],
         }
     }
 }
@@ -230,17 +250,53 @@ pub struct DatabaseUse {
     pub password: String,
 }
 
+/// A client of the login. The login makes its id and its secret when the
+/// installer registers it, and the container gets both.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Oidc {
-    pub client: String,
-    pub secret: String,
+    /// The installer's own name for it at the login. It never changes: a
+    /// new one is a new client.
+    pub key: String,
+    /// What people read at the login; administrators may change it there.
+    pub name: String,
+    /// What the login knows it as; it can tell some when a person stops.
+    #[serde(default)]
+    pub kind: ClientKind,
     /// The path login sends the browser back to.
     pub callback: String,
-    /// Whether this client's tokens name the realm groups the person is
-    /// in, by name, in the claim `groups`.
+    /// Paths login may send the browser to once it is signed out.
     #[serde(default)]
-    pub groups: bool,
+    pub after_logout: Vec<String>,
+    /// The variables the container reads its id and its secret from.
+    pub id_env: String,
+    pub secret_env: String,
+    #[serde(default)]
+    pub hook: Option<Hook>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    Forgejo,
+    Kavita,
+    Bookstack,
+    /// Signs people in, and learns that one stopped when it next refreshes.
+    #[default]
+    Generic,
+}
+
+/// How the login tells a service that keeps sessions of its own that a
+/// person stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    /// Where the login reaches it, inside.
+    pub url: String,
+    /// Run in the container once it is up, and printed there as JSON:
+    /// `token`, with which the login may manage its users, and for Forgejo
+    /// `source_id`, the login's number among its own sources.
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -262,7 +318,7 @@ pub struct Route {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Login {
-    /// The service signs people in itself, as a client of the login realm.
+    /// The service signs people in itself, as a client of the login.
     Oidc,
     /// The entry lets no one through without a login session.
     ForwardAuth,
@@ -320,21 +376,12 @@ impl Mount {
 }
 
 impl Container {
-    /// `repository:tag`, or `repository:tag@digest` once mirrored.
-    pub fn image_ref(&self) -> String {
-        match &self.digest {
-            Some(d) => format!("{}:{}@{d}", self.image, self.tag),
-            None => format!("{}:{}", self.image, self.tag),
-        }
-    }
-
-    /// Every secret it uses, by name.
+    /// Every secret of the manifest's it uses, by name.
     pub fn secrets(&self) -> impl Iterator<Item = &str> {
         self.secret_env
             .values()
             .map(String::as_str)
             .chain(self.database.iter().map(|d| d.password.as_str()))
-            .chain(self.oidc.iter().map(|o| o.secret.as_str()))
     }
 
     /// Every string a placeholder may be in.
@@ -377,12 +424,11 @@ impl Service {
 /// What the placeholders stand for.
 pub struct Context {
     pub domain: String,
-    pub admin_group: String,
     /// Public URL by route host.
     pub urls: BTreeMap<String, String>,
     pub issuer: String,
-    pub realm_internal: String,
-    pub realm_via_entry: String,
+    pub login_internal: String,
+    pub entry_address: String,
 }
 
 impl Manifest {
@@ -424,43 +470,52 @@ impl Manifest {
         self.secrets.iter().find(|s| s.name == name)
     }
 
-    /// The placeholders' values for these answers.
-    pub fn context(&self, answers: &Answers) -> Context {
+    /// The image a container runs: what the answers name for it, or the
+    /// manifest's. None when neither names one: the answers must.
+    pub fn image(&self, c: &Container, answers: &Answers) -> Option<String> {
+        let c = match &c.image_of {
+            Some(other) => self.container(other)?.1,
+            None => c,
+        };
+        if let Some(named) = answers.images.get(&c.name) {
+            return Some(named.clone());
+        }
+        let (image, tag) = (c.image.as_ref()?, c.tag.as_ref()?);
+        Some(match &c.digest {
+            Some(d) => format!("{image}:{tag}@{d}"),
+            None => format!("{image}:{tag}"),
+        })
+    }
+
+    /// The containers the answers keep whose image no one has named.
+    pub fn images_missing<'a>(&'a self, answers: &'a Answers) -> impl Iterator<Item = &'a str> {
+        self.wanted(answers)
+            .filter(|(_, c)| c.image_of.is_none() && self.image(c, answers).is_none())
+            .map(|(_, c)| c.name.as_str())
+    }
+
+    /// The placeholders' values for these answers, on this network.
+    pub fn context(&self, answers: &Answers, network: Subnet) -> Context {
         let urls: BTreeMap<String, String> = self
             .containers()
             .filter_map(|(_, c)| c.route.as_ref())
             .map(|r| (r.host.clone(), answers.public_url(&r.host)))
             .collect();
-        let (issuer, realm_internal, realm_via_entry) = match self.with_role(Role::Login) {
-            Some((_, c)) => {
-                let route = c.route.as_ref();
-                let host = route.map(|r| r.host.as_str()).unwrap_or_default();
-                let public = route
-                    .and_then(|r| urls.get(&r.host))
-                    .cloned()
-                    .unwrap_or_default();
-                let port = route
-                    .and_then(|r| c.ports.get(&r.port))
-                    .copied()
-                    .unwrap_or_default();
-                (
-                    format!("{public}/realms/{}", self.realm),
-                    format!("http://{}:{port}/realms/{}", c.name, self.realm),
-                    format!(
-                        "https://{host}.{}/realms/{}",
-                        answers.portal_domain, self.realm
-                    ),
-                )
-            }
-            None => (String::new(), String::new(), String::new()),
-        };
+        let login = self.with_role(Role::Login).map(|(_, c)| c);
+        let route = login.and_then(|c| c.route.as_ref());
         Context {
             domain: answers.portal_domain.clone(),
-            admin_group: self.admin_group.clone(),
+            // The login names itself by the address browsers reach it at.
+            issuer: route
+                .and_then(|r| urls.get(&r.host))
+                .cloned()
+                .unwrap_or_default(),
+            login_internal: login
+                .zip(route)
+                .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?)))
+                .unwrap_or_default(),
+            entry_address: network.entry().to_string(),
             urls,
-            issuer,
-            realm_internal,
-            realm_via_entry,
         }
     }
 
@@ -472,17 +527,6 @@ impl Manifest {
             e.push(format!(
                 "version {} is not {MANIFEST_VERSION}, the one this installer reads",
                 self.version
-            ));
-        }
-        if !label(&self.realm) {
-            e.push(format!("realm {:?} is not a plain name", self.realm));
-        }
-        // It is written into other services' settings, some of which
-        // quote it: a plain name needs no escaping in any of them.
-        if !label(&self.admin_group) {
-            e.push(format!(
-                "admin_group {:?} is not a plain name",
-                self.admin_group
             ));
         }
 
@@ -535,8 +579,9 @@ impl Manifest {
             }
         }
 
-        // Roles: one entry, one login, and the others when something needs them.
-        for role in [Role::Entry, Role::Login] {
+        // Roles: one entry, one login and the task that sets it up, and the
+        // others when something needs them.
+        for role in [Role::Entry, Role::Login, Role::LoginSetup] {
             let n = self
                 .containers()
                 .filter(|(_, c)| c.role == Some(role))
@@ -588,30 +633,43 @@ impl Manifest {
             let at = |what: String| format!("{}: {what}", c.name);
 
             // The image.
-            if c.image.is_empty()
-                || c.image.contains('@')
-                || c.image.rsplit('/').next().is_some_and(|l| l.contains(':'))
-                || !c.image.contains('/')
-            {
-                e.push(at(format!(
-                    "image {:?} must be a repository with its registry, without tag or digest",
-                    c.image
-                )));
-            }
-            if c.tag.is_empty() || c.tag == "latest" || c.tag.starts_with("latest-") {
-                e.push(at(format!(
-                    "tag {:?}: an exact version, never latest",
-                    c.tag
-                )));
-            }
-            if c.tag.contains(':') || c.tag.contains('@') {
-                e.push(at(format!("tag {:?} is not a plain tag", c.tag)));
-            }
-            if (c.image.to_ascii_lowercase() + &c.tag.to_ascii_lowercase()).contains("enterprise") {
-                e.push(at(format!(
-                    "{}:{} is an enterprise build; the open edition ships open-source ones",
-                    c.image, c.tag
-                )));
+            match (&c.image, &c.tag, &c.image_of) {
+                (Some(image), Some(tag), None) => {
+                    if image.is_empty()
+                        || image.contains('@')
+                        || image.rsplit('/').next().is_some_and(|l| l.contains(':'))
+                        || !image.contains('/')
+                    {
+                        e.push(at(format!(
+                            "image {image:?} must be a repository with its registry, without tag or digest"
+                        )));
+                    }
+                    if tag.is_empty() || tag == "latest" || tag.starts_with("latest-") {
+                        e.push(at(format!("tag {tag:?}: an exact version, never latest")));
+                    }
+                    if tag.contains(':') || tag.contains('@') {
+                        e.push(at(format!("tag {tag:?} is not a plain tag")));
+                    }
+                    if (image.to_ascii_lowercase() + &tag.to_ascii_lowercase())
+                        .contains("enterprise")
+                    {
+                        e.push(at(format!(
+                            "{image}:{tag} is an enterprise build; the open edition ships open-source ones"
+                        )));
+                    }
+                }
+                // Only the answers can name it.
+                (None, None, None) if c.digest.is_none() => {}
+                (None, None, Some(other)) if c.digest.is_none() => match self.container(other) {
+                    Some((os, o)) if o.image_of.is_none() && !s.may_outlive(os) => {}
+                    _ => e.push(at(format!(
+                        "image_of {other}, which is not a container kept with it that has an image of its own"
+                    ))),
+                },
+                _ => e.push(at(
+                    "an image has a tag, and one given by image_of or by the answers has neither"
+                        .into(),
+                )),
             }
             if let Some(d) = &c.digest {
                 let hex = d.strip_prefix("sha256:").unwrap_or("");
@@ -698,18 +756,19 @@ impl Manifest {
                     e.push(at(format!("secret {name} is not in the secrets list")));
                 }
             }
-            for var in c.secret_env.keys() {
-                if c.env.contains_key(var) {
-                    e.push(at(format!("{var} is both a plain and a secret variable")));
+            let of_client = c.oidc.iter().flat_map(|o| [&o.id_env, &o.secret_env]);
+            let mut vars = BTreeSet::new();
+            for var in c.env.keys().chain(c.secret_env.keys()).chain(of_client) {
+                if !vars.insert(var) {
+                    e.push(at(format!("{var} is set twice")));
                 }
-            }
-            for var in c.env.keys().chain(c.secret_env.keys()) {
                 if !env_name(var) {
                     e.push(at(format!("{var:?} is not a variable name")));
                 }
             }
 
             // Mounts.
+            let generated = c.role.map_or(&[][..], Role::generated_files);
             for m in &c.mounts {
                 if m.sources() != 1 {
                     e.push(at(format!(
@@ -742,8 +801,7 @@ impl Manifest {
                     }
                 }
                 if let Some(f) = &m.file {
-                    let generated = c.role.and_then(Role::generated_file);
-                    if !c.files.contains_key(f) && generated != Some(f.as_str()) {
+                    if !c.files.contains_key(f) && !generated.contains(&f.as_str()) {
                         e.push(at(format!("file {f} is not one of its files")));
                     }
                 }
@@ -757,10 +815,22 @@ impl Manifest {
                     }
                 }
             }
+            for t in &c.tmpfs {
+                if !t.starts_with('/') {
+                    e.push(at(format!("tmpfs {t:?} is not an absolute path")));
+                }
+            }
             for f in c.files.keys() {
-                if !file_name(f) || Some(f.as_str()) == c.role.and_then(Role::generated_file) {
+                if !file_name(f) || generated.contains(&f.as_str()) {
                     e.push(at(format!("file name {f:?} is not allowed")));
                 }
+            }
+            if c.setup.as_ref().is_some_and(Vec::is_empty)
+                || (c.setup.is_some() && c.kind != Kind::Service)
+            {
+                e.push(at(
+                    "setup is a command, run in what runs all the time".into()
+                ));
             }
 
             // Logins and routes.
@@ -776,20 +846,40 @@ impl Manifest {
                 }
             }
             if let Some(o) = &c.oidc {
-                if !label(&o.client) {
-                    e.push(at(format!("client {:?} is not a plain name", o.client)));
+                if !label(&o.key) || o.key.len() > 32 {
+                    e.push(at(format!(
+                        "client {:?} is not a plain name of 32 letters or fewer",
+                        o.key
+                    )));
                 }
-                if !clients.insert(o.client.as_str()) {
-                    e.push(at(format!("client {} is used twice", o.client)));
+                if !clients.insert(o.key.as_str()) {
+                    e.push(at(format!("client {} is used twice", o.key)));
                 }
-                if !o.callback.starts_with('/') {
-                    e.push(at(format!("callback {:?} is not a path", o.callback)));
+                if o.name.trim().is_empty() {
+                    e.push(at("the login has no name to show for it".into()));
+                }
+                for path in o.after_logout.iter().chain([&o.callback]) {
+                    if !path.starts_with('/') || !url_chars(path) {
+                        e.push(at(format!("callback {path:?} is not a path")));
+                    }
                 }
                 let routed = matches!(c.route.as_ref().map(|r| &r.login), Some(Login::Oidc));
                 if !routed && c.role != Some(Role::ForwardAuth) {
                     e.push(at(
                         "has a login client but no route that logs in with it".into()
                     ));
+                }
+                if let Some(h) = &o.hook {
+                    if o.kind == ClientKind::Generic {
+                        e.push(at("the login has no hook for a generic service".into()));
+                    }
+                    if !(h.url.starts_with("http://") && url_chars(&h.url)) || h.command.is_empty()
+                    {
+                        e.push(at(
+                            "a hook has an http URL inside, and a command that prints its token"
+                                .into(),
+                        ));
+                    }
                 }
             }
             if let Some(r) = &c.route {
@@ -802,8 +892,8 @@ impl Manifest {
                 if !c.ports.contains_key(&r.port) {
                     e.push(at(format!("route port {} is not one of its ports", r.port)));
                 }
-                if c.kind == Kind::Job {
-                    e.push(at("a job has no route".into()));
+                if c.kind != Kind::Service {
+                    e.push(at("only what runs all the time has a route".into()));
                 }
                 if let Some(h) = &r.home {
                     if !h.starts_with('/') || !url_chars(h) {
@@ -824,14 +914,39 @@ impl Manifest {
                     _ => {}
                 }
             }
-            if c.role == Some(Role::Login) && c.route.is_none() {
-                e.push(at("the login needs a route".into()));
+            if c.role == Some(Role::Login) {
+                if c.route.is_none() {
+                    e.push(at("the login needs a route".into()));
+                }
+                if self.login_key_file().is_none() {
+                    e.push(at(format!(
+                        "{LOGIN_KEY_FILE} must be in one of its data directories"
+                    )));
+                }
+            }
+            if (c.role == Some(Role::LoginSetup)) != (c.kind == Kind::Task) {
+                e.push(at("the login's setup, and only that, is a task".into()));
+            }
+            // It makes the master key, for the login to read.
+            if c.role == Some(Role::LoginSetup) {
+                let place = |c: &Container| -> BTreeSet<(Option<String>, String)> {
+                    let own = c.mounts.iter().filter(|m| m.data.is_some());
+                    own.map(|m| (m.data.clone(), m.at.clone())).collect()
+                };
+                let login = self.with_role(Role::Login);
+                if login.is_some_and(|(_, l)| !place(l).is_subset(&place(c))) {
+                    e.push(at(
+                        "the login's setup must mount the login's data where the login does".into(),
+                    ));
+                }
             }
 
             // Health.
             match (c.kind, &c.health) {
                 (Kind::Service, None) => e.push(at("no health check".into())),
-                (Kind::Job, Some(_)) => e.push(at("a job has no health check".into())),
+                (Kind::Job | Kind::Task, Some(_)) => {
+                    e.push(at("what runs to its end has no health check".into()))
+                }
                 (_, Some(h)) => {
                     if h.test.is_empty() {
                         e.push(at("an empty health check".into()));
@@ -842,7 +957,7 @@ impl Manifest {
                         }
                     }
                 }
-                (Kind::Job, None) => {}
+                (Kind::Job | Kind::Task, None) => {}
             }
         }
         if let Some(cycle) = self.dependency_cycle() {
@@ -855,7 +970,7 @@ impl Manifest {
         }
 
         // Placeholders, filled as for the default answers.
-        let ctx = self.context(&Answers::default());
+        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
         for (_, c) in self.containers() {
             for text in c.templated() {
                 if let Err(why) = expand(text, &ctx) {
@@ -873,6 +988,21 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// The login's master key: the file its settings name, if that is in a
+    /// data directory of its own, where it is kept.
+    pub fn login_key_file(&self) -> Option<&str> {
+        let (_, c) = self.with_role(Role::Login)?;
+        let file = c.env.get(LOGIN_KEY_FILE)?;
+        c.mounts
+            .iter()
+            .filter(|m| m.service.is_none() && m.data.is_some() && !m.read_only)
+            .any(|m| {
+                file.strip_prefix(&m.at)
+                    .is_some_and(|inside| inside.starts_with('/'))
+            })
+            .then_some(file.as_str())
+    }
+
     /// A ring in the containers' `depends_on`, if there is one: nothing in
     /// it could ever start.
     fn dependency_cycle(&self) -> Option<Vec<String>> {
@@ -933,10 +1063,9 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
         let name = after[..end].trim();
         let value = match name.split_once(':') {
             None if name == "domain" => ctx.domain.clone(),
-            None if name == "admin_group" => ctx.admin_group.clone(),
             None if name == "issuer" => ctx.issuer.clone(),
-            None if name == "realm_internal" => ctx.realm_internal.clone(),
-            None if name == "realm_via_entry" => ctx.realm_via_entry.clone(),
+            None if name == "login_internal" => ctx.login_internal.clone(),
+            None if name == "entry_address" => ctx.entry_address.clone(),
             Some(("url", host)) => ctx
                 .urls
                 .get(host)
@@ -1029,7 +1158,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_refused() {
-        let text = BASE.replace("realm: zerg\n", "realm: zerg\nadmin_password: x\n");
+        let text = BASE.replace("\ntier: base\n", "\ntier: base\nadmin_password: x\n");
         assert!(Manifest::from_yaml(&text).is_err());
         let text = BASE.replace("licence: MIT\n", "licence: MIT\n        restart: always\n");
         assert!(Manifest::from_yaml(&text).is_err());
@@ -1153,7 +1282,7 @@ mod tests {
             "secret no-such-secret is not in the secrets list",
         );
         fails(
-            |m| c(m, "keycloak").database.as_mut().unwrap().password = "nope".into(),
+            |m| c(m, "lair").database.as_mut().unwrap().password = "nope".into(),
             "secret nope is not in the secrets list",
         );
     }
@@ -1174,22 +1303,136 @@ mod tests {
 
     #[test]
     fn latest_is_refused() {
-        fails(|m| c(m, "valkey").tag = "latest".into(), "never latest");
-        fails(|m| c(m, "valkey").tag = String::new(), "never latest");
         fails(
-            |m| c(m, "valkey").image = "docker.io/valkey/valkey:latest".into(),
+            |m| c(m, "valkey").tag = Some("latest".into()),
+            "never latest",
+        );
+        fails(|m| c(m, "valkey").tag = Some(String::new()), "never latest");
+        fails(
+            |m| c(m, "valkey").image = Some("docker.io/valkey/valkey:latest".into()),
             "without tag or digest",
+        );
+    }
+
+    #[test]
+    fn an_image_is_the_manifests_or_anothers_or_the_answers() {
+        fails(|m| c(m, "valkey").tag = None, "an image has a tag");
+        fails(|m| c(m, "valkey").image = None, "an image has a tag");
+        fails(
+            |m| c(m, "lair-migrate").image_of = Some("nothing".into()),
+            "image_of nothing, which is not",
+        );
+        // Not through a third, nor of one the answers may leave out.
+        fails(
+            |m| c(m, "lair-migrate").image_of = Some("lair-apply".into()),
+            "image_of lair-apply, which is not",
+        );
+        fails(
+            |m| c(m, "lair-migrate").image_of = Some("meilisearch".into()),
+            "image_of meilisearch, which is not",
+        );
+
+        let m = base();
+        let image = |a: &Answers, name: &str| m.image(m.container(name).unwrap().1, a);
+        let mut a = Answers::default();
+        assert_eq!(image(&a, "lair"), None);
+        assert_eq!(image(&a, "lair-migrate"), None);
+        // Asked for once, for the container itself.
+        assert_eq!(m.images_missing(&a).collect::<Vec<_>>(), ["lair"]);
+        a.images
+            .insert("lair".into(), "x.example.com/lair:1".into());
+        assert_eq!(m.images_missing(&a).count(), 0);
+        assert_eq!(
+            image(&a, "lair-migrate").as_deref(),
+            Some("x.example.com/lair:1")
+        );
+    }
+
+    #[test]
+    fn setup_is_a_command_in_what_runs_all_the_time() {
+        fails(|m| c(m, "postgres").setup = Some(Vec::new()), "setup is a");
+        fails(
+            |m| c(m, "lair-migrate").setup = Some(vec!["true".into()]),
+            "setup is a command",
+        );
+    }
+
+    #[test]
+    fn a_task_is_the_logins_setup_and_nothing_else() {
+        fails(
+            |m| c(m, "lair-migrate").kind = Kind::Task,
+            "the login's setup, and only that, is a task",
+        );
+        fails(
+            |m| c(m, "lair-apply").kind = Kind::Job,
+            "the login's setup, and only that, is a task",
+        );
+    }
+
+    #[test]
+    fn the_logins_setup_makes_the_key_the_login_reads() {
+        fails(
+            |m| c(m, "lair-apply").mounts[0].at = "/var/lib/other".into(),
+            "must mount the login's data where the login does",
+        );
+    }
+
+    #[test]
+    fn the_master_key_is_kept() {
+        assert_eq!(base().login_key_file(), Some("/var/lib/lair/master.key"));
+        let key = |m: &mut Manifest, file: &str| {
+            c(m, "lair").env.insert(LOGIN_KEY_FILE.into(), file.into());
+        };
+        fails(|m| key(m, "/run/master.key"), "must be in one of its data");
+        fails(|m| key(m, "/var/lib/lair"), "must be in one of its data");
+    }
+
+    #[test]
+    fn a_client_of_the_login_is_what_the_login_takes() {
+        fn oidc<'a>(m: &'a mut Manifest, name: &str) -> &'a mut Oidc {
+            c(m, name).oidc.as_mut().unwrap()
+        }
+        fails(|m| oidc(m, "grafana").key = "wiki".into(), "is used twice");
+        fails(|m| oidc(m, "grafana").key = "Grafana".into(), "plain name");
+        fails(|m| oidc(m, "grafana").key = "g".repeat(33), "plain name");
+        fails(|m| oidc(m, "grafana").name = " ".into(), "no name to show");
+        fails(
+            |m| oidc(m, "grafana").callback = "x".into(),
+            "is not a path",
+        );
+        fails(
+            |m| oidc(m, "grafana").after_logout = vec!["https://x/".into()],
+            "is not a path",
+        );
+        fails(
+            |m| oidc(m, "grafana").secret_env = "GF_DATABASE_PASSWORD".into(),
+            "GF_DATABASE_PASSWORD is set twice",
+        );
+        fails(
+            |m| oidc(m, "bookstack").kind = ClientKind::Generic,
+            "no hook for a generic service",
+        );
+        fails(
+            |m| oidc(m, "bookstack").hook.as_mut().unwrap().url = "bookstack".into(),
+            "a hook has an http URL",
+        );
+        fails(
+            |m| c(m, "valkey").oidc = Some(c(m, "grafana").oidc.clone().unwrap()),
+            "has a login client but no route",
         );
     }
 
     #[test]
     fn enterprise_builds_are_refused() {
         fails(
-            |m| c(m, "meilisearch").image = "docker.io/getmeili/meilisearch-enterprise".into(),
+            |m| {
+                c(m, "meilisearch").image =
+                    Some("docker.io/getmeili/meilisearch-enterprise".into());
+            },
             "enterprise build",
         );
         fails(
-            |m| c(m, "victoriametrics").tag = "v1.158.0-enterprise".into(),
+            |m| c(m, "victoriametrics").tag = Some("v1.158.0-enterprise".into()),
             "enterprise build",
         );
     }
@@ -1300,7 +1543,7 @@ mod tests {
     fn dependency_rings_are_refused() {
         fails(
             |m| c(m, "postgres").depends_on.push("grafana".into()),
-            "depends_on goes round: postgres -> grafana -> postgres",
+            "depends_on goes round: grafana -> postgres -> grafana",
         );
         fails(
             |m| {
@@ -1314,7 +1557,7 @@ mod tests {
     #[test]
     fn an_own_login_says_why() {
         fails(
-            |m| c(m, "keycloak").route.as_mut().unwrap().why = None,
+            |m| c(m, "lair").route.as_mut().unwrap().why = None,
             "says why",
         );
     }
@@ -1322,7 +1565,7 @@ mod tests {
     #[test]
     fn roles_are_in_services_always_kept() {
         for (container, role) in [
-            ("keycloak", "Login"),
+            ("lair", "Login"),
             ("postgres", "Database"),
             ("caddy", "Entry"),
             ("oauth2-proxy", "ForwardAuth"),
@@ -1353,16 +1596,14 @@ mod tests {
     }
 
     #[test]
-    fn the_admin_group_is_a_plain_name() {
-        for bad in ["", "Admins", "admins'", "admins group", "a{{b}}"] {
-            fails(|m| m.admin_group = bad.into(), "admin_group");
-        }
-        assert!(base().validate().is_ok());
-    }
-
-    #[test]
     fn one_entry_and_one_login() {
-        fails(|m| c(m, "keycloak").role = None, "role Login");
+        for (container, role) in [
+            ("caddy", "Entry"),
+            ("lair", "Login"),
+            ("lair-apply", "LoginSetup"),
+        ] {
+            fails(|m| c(m, container).role = None, &format!("role {role}"));
+        }
     }
 
     #[test]
@@ -1388,21 +1629,13 @@ mod tests {
     #[test]
     fn placeholders_are_filled() {
         let m = base();
-        let ctx = m.context(&Answers::default());
-        assert_eq!(
-            expand("{{issuer}}/x", &ctx).unwrap(),
-            "https://login.zerg.internal/realms/zerg/x"
-        );
-        assert_eq!(
-            expand("{{realm_internal}}", &ctx).unwrap(),
-            "http://keycloak:8080/realms/zerg"
-        );
-        assert_eq!(
-            expand("{{realm_via_entry}}", &ctx).unwrap(),
-            "https://login.zerg.internal/realms/zerg"
-        );
-        assert_eq!(expand("a{{ domain }}b", &ctx).unwrap(), "azerg.internalb");
-        assert_eq!(expand("{{admin_group}}", &ctx).unwrap(), "admins");
+        let ctx = m.context(&Answers::default(), Subnet::DEFAULT);
+        let filled = |text: &str| expand(text, &ctx).unwrap();
+        assert_eq!(filled("{{issuer}}/x"), "https://login.zerg.internal/x");
+        assert_eq!(filled("{{login_internal}}"), "http://lair:8640");
+        assert_eq!(filled("{{entry_address}}"), "172.31.250.10");
+        assert_eq!(filled("{{url:wiki}}"), "https://wiki.zerg.internal");
+        assert_eq!(filled("a{{ domain }}b"), "azerg.internalb");
         assert!(expand("{{domain", &ctx).is_err());
     }
 

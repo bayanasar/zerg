@@ -5,12 +5,16 @@ projects' work, run from their own images, named in `stack/base.yaml`.
 None of them is modified. Passing their images on, as an offline install
 does, is distributing them, and each licence says what that asks.
 
+The login is the exception: Lair is Zerg's own, it is not open source, and
+nothing here gives a right to pass its image on. It is a program of its own,
+which the others speak to over the network.
+
 | Service | Component | Image | Licence |
 |---|---|---|---|
 | entry | Caddy | `docker.io/library/caddy` | Apache-2.0 |
 | entry | step-ca | `docker.io/smallstep/step-ca` | Apache-2.0 |
 | entry | oauth2-proxy | `quay.io/oauth2-proxy/oauth2-proxy` (`-alpine` build) | MIT |
-| login | Keycloak | `quay.io/keycloak/keycloak` | Apache-2.0 |
+| login | Lair | named by the answers; not public | Zerg's own, not open source |
 | database | PostgreSQL | `docker.io/library/postgres` | PostgreSQL |
 | cache | Valkey | `docker.io/valkey/valkey` | BSD-3-Clause |
 | objects | RustFS | `docker.io/rustfs/rustfs` | Apache-2.0 |
@@ -49,3 +53,10 @@ What each asks when its image is passed on:
   LinuxServer.io's, which is used here.
 - **Higress** publishes its images on its own registry, on Alibaba Cloud;
   it has mirrors for North America and South-East Asia under the same path.
+
+## In the `zerg` command
+
+It is built from Rust libraries, named at their exact versions in
+`Cargo.lock`. Each is under a permissive licence, or offers one: MIT,
+Apache-2.0, ISC, BSD-3-Clause or Unicode-3.0. Passing the built program on
+asks that their licence texts and copyright notices go with it.
