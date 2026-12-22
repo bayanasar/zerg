@@ -37,6 +37,8 @@ const INTERNAL: &str = "zerg";
 const EDGE: &str = "edge";
 /// The job the renderer adds to make data directories and set their owners.
 pub const PREPARE: &str = "prepare";
+/// How it begins: with whether the data directory is this install's.
+const CLAIM: &str = include_str!("claim.sh");
 /// The profile of the containers only the installer runs.
 const TASK: &str = "task";
 /// The label that holds the hash of what configures a container beside its
@@ -123,13 +125,6 @@ pub fn render(m: &Manifest, a: &Answers, network: Subnet) -> Result<Rendered, St
         }
     }
     Ok(Rendered { files, env })
-}
-
-/// Whether there is a [`PREPARE`] job: some data directory has an owner.
-pub fn prepares(m: &Manifest, a: &Answers) -> bool {
-    m.wanted(a)
-        .flat_map(|(_, c)| &c.mounts)
-        .any(|mt| mt.owner.is_some())
 }
 
 /// The secrets the services the answers keep use, by name.
@@ -464,9 +459,7 @@ impl Renderer<'_> {
         for (s, c) in self.m.wanted(self.a) {
             services.insert(c.name.clone(), self.container(s, c)?);
         }
-        if let Some(prepare) = self.prepare()? {
-            services.insert(PREPARE.into(), prepare);
-        }
+        services.insert(PREPARE.into(), self.prepare()?);
         let internal = Network {
             internal: true,
             ipam: Some(Ipam {
@@ -619,7 +612,7 @@ impl Renderer<'_> {
 
     /// The job that makes the data directories that must belong to a given
     /// owner, and gives them to it.
-    fn prepare(&self) -> Result<Option<ComposeService>, String> {
+    fn prepare(&self) -> Result<ComposeService, String> {
         let owned: BTreeSet<(String, &str)> = self
             .m
             .wanted(self.a)
@@ -629,9 +622,6 @@ impl Renderer<'_> {
                     .filter_map(move |mt| Some((self.data_path(s, mt)?, mt.owner.as_deref()?)))
             })
             .collect();
-        if owned.is_empty() {
-            return Ok(None);
-        }
         let (_, helper) = self
             .m
             .container(&self.m.helper)
@@ -640,21 +630,27 @@ impl Renderer<'_> {
         // What the services keep is no other user's of this machine to read.
         // The containers do not need the way in: the engine mounts their
         // directories as root.
-        let mut script = String::from("set -e\nchmod 700 /zerg-data");
+        let mut script = format!("{CLAIM}chmod 700 /zerg-data");
         for (p, owner) in &owned {
             let p = inside(p);
             script += &format!("\nmkdir -p {p}\nchown {owner} {p}");
         }
-        Ok(Some(ComposeService {
+        Ok(ComposeService {
             image: self.image(helper)?,
-            entrypoint: Some(vec!["sh".into(), "-c".into()]),
-            command: Some(vec![literal(&script)]),
+            // What follows it are its arguments: none, unless it is asked
+            // whose the directory is.
+            entrypoint: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                literal(&script),
+                PREPARE.into(),
+            ]),
             volumes: vec![format!("{}:/zerg-data", self.a.data_dir)],
             network_mode: Some("none"),
             mem_limit: "128m".into(),
             restart: "no",
             ..ComposeService::default()
-        }))
+        })
     }
 
     // --------------------------------------------------------- entry
@@ -1427,7 +1423,7 @@ mod tests {
     #[test]
     fn the_data_directory_is_closed_to_others() {
         let s = services(&manifest(), &answers());
-        let script = s[PREPARE]["command"][0].as_str().unwrap();
+        let script = s[PREPARE]["entrypoint"][2].as_str().unwrap();
         assert!(script.contains("chmod 700 /zerg-data"), "{script}");
         assert!(
             script.contains("\nchown 8640:8640 /zerg-data/login/lair"),

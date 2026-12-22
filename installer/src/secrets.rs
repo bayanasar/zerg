@@ -100,6 +100,13 @@ impl Secrets {
     }
 }
 
+/// A name no other install has. It is not a secret.
+pub fn new_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("random source: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// A new secret, from the operating system's random source.
 fn generate(s: &Secret) -> Result<String, String> {
     match s.format {

@@ -57,6 +57,11 @@ const STEP_CA: &str = r#"#!/bin/sh
 echo "step-ca $*"
 "#;
 
+/// Only root can, and the tests are not.
+const CHOWN: &str = r#"#!/bin/sh
+echo "chown $*" >> "$T/log"
+"#;
+
 const MARIADB: &str = r#"#!/bin/sh
 case $* in
   *"information_schema.tables"*) cat "$T/tables" ;;
@@ -112,6 +117,7 @@ impl Machine {
             ("mariadb", MARIADB),
             ("entrypoint.sh", CA_ENTRYPOINT),
             ("step-ca", STEP_CA),
+            ("chown", CHOWN),
         ] {
             let path = m.0.join("bin").join(name);
             fs::write(&path, text).unwrap();
@@ -178,6 +184,10 @@ impl Machine {
             std::env::var("PATH").unwrap()
         );
         let file = |name: &str| fs::File::create(self.0.join(name)).unwrap();
+        let input = match fs::File::open(self.0.join("input")) {
+            Ok(f) => Stdio::from(f),
+            Err(_) => Stdio::null(),
+        };
         let child = Command::new("sh")
             .arg(self.0.join(script))
             .args(args)
@@ -189,7 +199,7 @@ impl Machine {
             .env("CONFIGPATH", "ca.json")
             .env("ZERG_DB_LAIR_PASSWORD", "the-login-password")
             .env("ZERG_DB_GRAFANA_PASSWORD", "the-metrics-password")
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(file(&format!("{script}.out")))
             .stderr(file(&format!("{script}.err")))
             .spawn()
@@ -321,6 +331,55 @@ fn the_password_of_the_certificate_authority_is_not_logged() {
     // What it does not get done is said, and it does not go on.
     m.write("broken", "");
     assert_eq!(m.run("ca.sh", &[]), (false, "why\n".into()));
+}
+
+#[test]
+fn a_data_directory_is_one_installs_alone() {
+    let m = Machine::new("claim");
+    let compose: serde_norway::Value =
+        serde_norway::from_str(&m.read("rendered/compose.yaml")).unwrap();
+    let script = compose["services"]["prepare"]["entrypoint"][2]
+        .as_str()
+        .unwrap();
+    let data = m.0.join("data");
+    m.write(
+        "prepare.sh",
+        &script
+            .replace("$$", "$")
+            .replace("/zerg-data", &data.to_string_lossy()),
+    );
+    let claim = |id: &str, known: &str| {
+        m.write("input", &format!("{id}\n"));
+        m.start("prepare.sh", &["claim", known]).end().code()
+    };
+    let mode = || fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Someone's own files, which stay as they are, for all to read.
+    m.write("data/letter", "");
+    assert_eq!(claim("one", "new"), Some(5));
+    assert_eq!(claim("one", "known"), Some(5));
+    fs::remove_file(m.0.join("data/letter")).unwrap();
+    // Empty, where the install had its data: it must be somewhere else.
+    fs::create_dir(m.0.join("data/lost+found")).unwrap();
+    assert_eq!(claim("one", "known"), Some(4));
+    assert_eq!(mode(), 0o755);
+    assert!(!m.has("data/.zerg-install"));
+
+    assert_eq!(claim("one", "new"), Some(0));
+    assert_eq!(mode(), 0o700);
+    // Now it is the one's, whatever is in it, and no other's.
+    m.write("data/pages", "");
+    assert_eq!(claim("one", "new"), Some(0));
+    assert_eq!(claim("one", "known"), Some(0));
+    assert_eq!(claim("two", "new"), Some(3));
+    assert_eq!(claim("two", "known"), Some(3));
+    assert_eq!(m.log(), "", "it only looks");
+
+    // Every start gives each directory below to who must own it.
+    assert_eq!(m.run("prepare.sh", &[]), (true, String::new()));
+    assert!(m.has("data/login/lair"));
+    assert!(m.log().contains("chown 8640:8640"));
 }
 
 #[test]

@@ -85,9 +85,7 @@ impl Blueprint {
         let (_, entry) = m.with_role(Role::Entry).expect("a validated manifest");
         let (_, backup) = m.with_role(Role::Backup).expect("a validated manifest");
         let mut jobs = of(Kind::Job);
-        if render::prepares(m, a) {
-            jobs.insert(render::PREPARE.into());
-        }
+        jobs.insert(render::PREPARE.into());
         Ok(Blueprint {
             answers: a.clone(),
             network,

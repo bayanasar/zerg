@@ -67,7 +67,8 @@ What it asks:
 - the name of the install, your organisation's name, and the first
   administrator's name and sign-in address. Everyone's address ends in the
   same domain, until an administrator adds another;
-- where data goes, and where backups go;
+- where data goes, a directory of its own that is new or empty, and where
+  backups go;
 - which model provider the gateway uses, if any, and whether you want online
   Office editing;
 - the login's image;
@@ -139,6 +140,12 @@ zerg rollback
 brings back the settings and the versions that ran before. It does not turn
 back the data: should an older version not read what a newer one wrote,
 restore the backup that was taken in between.
+
+To move the data to another disk, run `docker compose down` in the install's
+directory, move the whole data directory as root, keeping its owners (`sudo
+mv`, or `sudo cp -a`), and then answer `zerg setup` with the new place. A data
+directory belongs to one install: `zerg` takes no other's, none with files in
+it that are not Zerg's, and not the empty place where a disk is not connected.
 
 `answers.yaml` holds what setup asked, and may also hold:
 

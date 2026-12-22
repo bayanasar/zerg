@@ -33,6 +33,11 @@ pub struct State {
     /// services' settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Subnet>,
+    /// What it marks its data directory with, and the directory it marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_admin: Option<FirstAdmin>,
     /// The backup directory whose backups the recovery passphrase opens.
@@ -45,6 +50,8 @@ impl Default for State {
         State {
             version: STATE_VERSION,
             network: None,
+            id: None,
+            data_dir: None,
             first_admin: None,
             recovery: None,
         }
@@ -205,6 +212,14 @@ impl Install {
         let text = serde_json::to_string_pretty(value).expect("it serialises") + "\n";
         files::write(&path, &text, Mode::Private).map(|_| ())
     }
+}
+
+/// What to do about data that is not where the answers say.
+pub fn to_move(install: &Path, from: &str, to: &str) -> String {
+    format!(
+        "the data is in {from}, and the answers now say {to}. To move it: stop the services with `docker compose down` in {}, move all of the directory there (as root, keeping owners), and run `zerg apply` again",
+        install.display()
+    )
 }
 
 /// The answers in `dir`, if there are any.

@@ -18,6 +18,7 @@ use crate::engine::{Engine, Seen};
 use crate::manifest::Manifest;
 use crate::network::{Block, Subnet};
 use crate::process::Output;
+use crate::render::PREPARE;
 use crate::verify::{Page, Web};
 
 /// A certificate made for the tests, whose key was thrown away.
@@ -61,6 +62,10 @@ pub struct World {
     pub connected: bool,
     pub trouble: Option<String>,
     pub keys: Vec<(String, String)>,
+    /// What the data directory is marked with, and whether files that are
+    /// no install's are in it.
+    pub mark: Option<String>,
+    pub others_files: bool,
     /// Pages the entry answers with instead of those that work.
     pub pages: BTreeMap<String, Page>,
 }
@@ -246,12 +251,26 @@ impl Engine for Fake {
     }
 
     fn task(&self, container: &str, args: &[&str], input: &[u8]) -> Result<Output, String> {
+        let input = std::str::from_utf8(input).unwrap();
+        if let (PREPARE, ["claim", known]) = (container, args) {
+            let mut w = self.world();
+            let code = match (&w.mark, w.others_files) {
+                (Some(mark), _) => 3 * i32::from(mark != input.trim()),
+                (None, true) => 5,
+                (None, false) if *known == "known" => 4,
+                (None, false) => {
+                    w.mark = Some(input.trim().into());
+                    w.log.push("task prepare claim".into());
+                    0
+                }
+            };
+            return Ok(output(code, "", ""));
+        }
         let line = [&["task", container], args].concat().join(" ");
         if let Err(broken) = self.act(line) {
             return Ok(broken);
         }
         let rotate: Vec<&str> = args.iter().copied().filter(|a| *a != "--rotate").collect();
-        let input = std::str::from_utf8(input).unwrap();
         Ok(self.world().login.apply(&rotate, input))
     }
 

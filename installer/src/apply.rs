@@ -14,7 +14,8 @@ use crate::engine::{Engine, Seen};
 use crate::facts::scrub;
 use crate::install::{self, Install, State};
 use crate::network::{Block, Subnet};
-use crate::secrets::Secrets;
+use crate::render::PREPARE;
+use crate::secrets::{new_id, Secrets};
 
 /// How long all of the containers may take to come up, how long one may be
 /// down before it is said to have failed, and how often to look.
@@ -46,8 +47,9 @@ impl Apply<'_> {
         let b = self.blueprint;
         self.fetch()?;
         self.back_up_before_new_versions()?;
-        self.install.keep_current(b)?;
         self.write()?;
+        self.claim()?;
+        self.install.keep_current(b)?;
 
         let first: Vec<&str> = b.first.keys().map(String::as_str).collect();
         (self.say)(&format!("Starting {}", first.join(" and ")));
@@ -126,6 +128,55 @@ impl Apply<'_> {
         crate::backup::now(self.engine, &self.secrets, &good.backup).map_err(|e| {
             format!("{e}\nNothing was changed: the way back from other versions is a backup from before them.")
         })
+    }
+
+    /// Sees to it that the data directory is this install's, before anything
+    /// is written there: not another's, nor one with a person's own files,
+    /// nor the empty place where a disk is not connected.
+    fn claim(&mut self) -> Result<(), String> {
+        let id = match &self.state.id {
+            Some(id) => id.clone(),
+            None => {
+                let id = new_id()?;
+                self.state.id = Some(id.clone());
+                self.install.keep_state(&self.state)?;
+                id
+            }
+        };
+        let dir = &self.blueprint.answers.data_dir;
+        let before = self.state.data_dir.clone();
+        let known = if before.is_some() { "known" } else { "new" };
+        let input = format!("{id}\n");
+        let out = self
+            .engine
+            .task(PREPARE, &["claim", known], input.as_bytes())?;
+        match (out.code, before) {
+            (Some(0), before) => {
+                if before.as_ref() != Some(dir) {
+                    self.state.data_dir = Some(dir.clone());
+                    self.install.keep_state(&self.state)?;
+                }
+                Ok(())
+            }
+            (Some(3), _) => Err(format!(
+                "{dir} has the data of another install, which opens only with that one's secrets. Choose another data directory with `zerg setup`; or run zerg in the directory of that install, or restore its last backup (`zerg restore`)"
+            )),
+            (Some(4), Some(before)) if before == *dir => Err(format!(
+                "{dir} is empty, and this install had its data there. If it is on a disk of its own, connect that, and run this again. To begin anew, with nothing of it, copy {} to a new directory and run `zerg apply` there",
+                install::ANSWERS
+            )),
+            (Some(4), Some(before)) => Err(install::to_move(self.install.dir(), &before, dir)),
+            (Some(5), _) => Err(format!(
+                "{dir} is not empty, and what is there is not Zerg's: choose another data directory with `zerg setup`"
+            )),
+            _ => {
+                let said = self.secrets.hide(&scrub_lines(&out.stderr));
+                Err(with_hint(
+                    &format!("{dir} could not be made ready for the data: {said}"),
+                    hint(&said),
+                ))
+            }
+        }
     }
 
     /// Writes the files the containers run from, with the secrets there are
@@ -464,6 +515,7 @@ mod tests {
         let log = engine.log();
         let order = [
             "pull ",
+            "task prepare claim",
             "up mariadb postgres",
             "exec postgres sh /zerg/databases.sh",
             "up postgres lair-migrate prepare",
@@ -639,7 +691,51 @@ mod tests {
         );
         let e = dir.run(&engine, &b).0.unwrap_err();
         assert!(e.contains("lair-migrate stopped, with exit code 1"), "{e}");
-        assert!(!engine.log().iter().any(|l| l.starts_with("task")));
+        assert!(!engine
+            .log()
+            .iter()
+            .any(|l| l.starts_with("task lair-apply")));
+    }
+
+    #[test]
+    fn a_data_directory_that_is_not_its_own_is_left_as_it_is() {
+        let dir = Dir::new("claim");
+        let mut a = answers();
+        let engine = Fake::new(&blueprint(&a));
+        let refused = |a: &Answers| {
+            engine.log();
+            let e = dir.run(&engine, &blueprint(a)).0.unwrap_err();
+            assert!(!engine.log().iter().any(|l| l.starts_with("up")), "{e}");
+            e
+        };
+        engine.world().others_files = true;
+        assert!(refused(&a).contains("/srv/zerg is not empty"));
+        engine.world().others_files = false;
+        engine.world().mark = Some("another".into());
+        assert!(refused(&a).contains("the data of another install"));
+        // Nothing was installed there: `zerg rollback` has nothing to say
+        // of the directory.
+        assert!(!dir.0.join("history").exists());
+
+        engine.world().mark = None;
+        let (done, state) = dir.run(&engine, &blueprint(&a));
+        done.unwrap();
+        assert_eq!(engine.world().mark, state.id);
+        assert_eq!(state.data_dir.as_deref(), Some("/srv/zerg"));
+
+        // Its disk is not connected, or it was not moved.
+        let mark = engine.world().mark.take();
+        assert!(refused(&a).contains("connect that"));
+        a.data_dir = "/mnt/new".into();
+        let e = refused(&a);
+        assert!(
+            e.contains("/srv/zerg") && e.contains("/mnt/new") && e.contains("To move it"),
+            "{e}"
+        );
+        engine.world().mark = mark;
+        let (done, state) = dir.run(&engine, &blueprint(&a));
+        done.unwrap();
+        assert_eq!(state.data_dir.as_deref(), Some("/mnt/new"));
     }
 
     #[test]

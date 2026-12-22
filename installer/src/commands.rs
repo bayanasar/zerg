@@ -334,11 +334,10 @@ impl Outside {
             }
         }
         if last.data_dir != answers.data_dir && there {
-            return Err(format!(
-                "the data is in {}, and the answers now say {}. To move it: stop the services with `docker compose down` in {}, move all of the directory there (as root, keeping owners), and run `zerg apply` again",
-                last.data_dir,
-                answers.data_dir,
-                install.dir().display()
+            return Err(install::to_move(
+                install.dir(),
+                &last.data_dir,
+                &answers.data_dir,
             ));
         }
         Ok(())
