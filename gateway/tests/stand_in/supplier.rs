@@ -263,8 +263,9 @@ fn whole(protocol: Protocol, model: &str, text: &str, usage: Usage) -> Value {
         }),
         Protocol::Responses => json!({
             "id": "resp_1", "object": "response", "status": "completed", "model": model,
-            "output": [{ "type": "message", "role": "assistant",
-                "content": [{ "type": "output_text", "text": text }] }],
+            "output": [{ "id": "msg_1", "type": "message", "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text, "annotations": [] }] }],
             "usage": usage,
         }),
         Protocol::Messages => json!({
@@ -320,18 +321,43 @@ fn events(protocol: Protocol, model: &str, text: &str, usage: Usage, body: &Valu
         }
         Protocol::Responses => {
             let done = whole(protocol, model, text, usage);
+            let mut begun = done.clone();
+            begun["status"] = json!("in_progress");
+            begun["output"] = json!([]);
+            begun["usage"] = Value::Null;
+            let item = done["output"][0].clone();
+            let mut empty = item.clone();
+            empty["status"] = json!("in_progress");
+            empty["content"] = json!([]);
+            // Each of these says where in the answer it belongs.
+            let of_text = |kind: &str, what: &str, value: Value| {
+                let mut event = json!({ "type": format!("response.{kind}"), "item_id": "msg_1",
+                    "output_index": 0, "content_index": 0 });
+                event[what] = value;
+                named(event)
+            };
+            let part = json!({ "type": "output_text", "text": "", "annotations": [] });
             Events {
-                before: vec![named(
-                    json!({ "type": "response.created", "response": { "id": "resp_1" } }),
-                )],
+                before: vec![
+                    named(json!({ "type": "response.created", "response": begun })),
+                    named(
+                        json!({ "type": "response.output_item.added", "output_index": 0,
+                        "item": empty }),
+                    ),
+                    of_text("content_part.added", "part", part),
+                ],
                 text: pieces
-                    .map(|word| {
-                        named(json!({ "type": "response.output_text.delta", "delta": word }))
-                    })
+                    .map(|word| of_text("output_text.delta", "delta", json!(word)))
                     .collect(),
-                after: vec![named(
-                    json!({ "type": "response.completed", "response": done }),
-                )],
+                after: vec![
+                    of_text("output_text.done", "text", json!(text)),
+                    of_text("content_part.done", "part", item["content"][0].clone()),
+                    named(
+                        json!({ "type": "response.output_item.done", "output_index": 0,
+                        "item": item }),
+                    ),
+                    named(json!({ "type": "response.completed", "response": done })),
+                ],
             }
         }
         Protocol::Messages => {
