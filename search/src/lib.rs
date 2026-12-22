@@ -3,6 +3,7 @@
 //! them. `README.md` says what it does and how to run it.
 #![cfg(target_os = "linux")]
 
+pub mod extract;
 pub mod fold;
 pub mod html;
 pub mod passage;
