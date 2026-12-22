@@ -202,69 +202,94 @@ const GROUPS: usize = 1000;
 /// How often the source is looked at: as often as a wiki, by default.
 const EVERY: Duration = Duration::from_secs(15);
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "takes long: see README.md"]
-async fn measure_a_large_index() {
-    let articles = articles();
-    let many = articles.len();
-    let characters: usize = articles
-        .iter()
-        .map(|article| article.text.chars().count())
-        .sum();
-    let shelf = Shelf::default();
-    let id = |i: usize| i.to_string();
-    for (i, article) in articles.iter().enumerate() {
-        // Each document is read by all staff and by one group of a thousand.
-        let group = format!("group-{}", i % GROUPS);
-        // The title is in the text, too. As a title it would make it easy.
-        shelf.put(
-            &id(i),
-            &format!("#{i}"),
-            &article.text,
-            groups(&["staff", &group]),
+/// Very many documents, all of them indexed.
+struct Large {
+    articles: Vec<Article>,
+    shelf: Shelf,
+    world: World,
+}
+
+fn id(i: usize) -> String {
+    i.to_string()
+}
+
+impl Large {
+    async fn index() -> Large {
+        let articles = articles();
+        let many = articles.len();
+        let characters: usize = articles
+            .iter()
+            .map(|article| article.text.chars().count())
+            .sum();
+        let shelf = Shelf::default();
+        for (i, article) in articles.iter().enumerate() {
+            // Each document is read by all staff and by one group of a thousand.
+            let group = format!("group-{}", i % GROUPS);
+            // The title is in the text, too. As a title it would make it easy.
+            shelf.put(
+                &id(i),
+                &format!("#{i}"),
+                &article.text,
+                groups(&["staff", &group]),
+            );
+        }
+        println!(
+            "{many} documents, {} million characters {}",
+            characters / 1_000_000,
+            load()
         );
-    }
-    println!(
-        "{many} documents, {} million characters {}",
-        characters / 1_000_000,
-        load()
-    );
 
-    let begun = Instant::now();
-    let engine = match std::env::var_os("ZERG_SEARCH_INDEX") {
-        Some(directory) => Engine::over(directory.into(), None).await,
-        None => Engine::start().await,
-    };
-    let world = World::with(engine, EVERY, shelf.clone(), 20 * EVERY).await;
-    let mut said = Instant::now();
-    loop {
-        let known = world.service().catalog.read().unwrap().len();
-        if known == many {
-            break;
+        let begun = Instant::now();
+        let engine = match std::env::var_os("ZERG_SEARCH_INDEX") {
+            Some(directory) => Engine::over(directory.into(), None).await,
+            None => Engine::start().await,
+        };
+        let world = World::with(engine, EVERY, shelf.clone(), 20 * EVERY).await;
+        let mut said = Instant::now();
+        loop {
+            let known = world.service().catalog.read().unwrap().len();
+            // An index that was there already may not be like the shelf yet.
+            let looked = world.service().sources[0].is_open(20 * EVERY);
+            if known == many && looked && unsettled(&world) == 0 {
+                break;
+            }
+            if said.elapsed() > Duration::from_secs(60) {
+                println!("  {known} indexed after {:.0?} {}", begun.elapsed(), load());
+                said = Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if said.elapsed() > Duration::from_secs(60) {
-            println!("  {known} indexed after {:.0?} {}", begun.elapsed(), load());
-            said = Instant::now();
+        let passages: u32 = {
+            let service = world.service();
+            let catalog = service.catalog.read().unwrap();
+            (0..many)
+                .map(|i| catalog.passages(DocId::new("shelf", &id(i))))
+                .sum()
+        };
+        println!(
+            "indexed in {:.0?}: {passages} passages {}",
+            begun.elapsed(),
+            load()
+        );
+        println!("  the engine: {}", memory(world.engine.process()));
+        println!("  disk: {} MiB", disk(world.engine.data()) >> 20);
+        Large {
+            articles,
+            shelf,
+            world,
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let passages: u32 = {
-        let service = world.service();
-        let catalog = service.catalog.read().unwrap();
-        (0..many)
-            .map(|i| catalog.passages(DocId::new("shelf", &id(i))))
-            .sum()
-    };
-    println!(
-        "indexed in {:.0?}: {passages} passages {}",
-        begun.elapsed(),
-        load()
-    );
-    println!("  the engine: {}", memory(world.engine.process()));
-    println!("  disk: {} MiB", disk(world.engine.data()) >> 20);
+}
 
-    // Known documents by their titles, in either script.
-    let script = Script(traditional());
+/// Documents whose other readers the engine has yet to be told of.
+fn unsettled(world: &World) -> usize {
+    let service = world.service();
+    let catalog = service.catalog.read().unwrap();
+    catalog.unsettled("shelf").access.len()
+}
+
+/// Documents that begin with their title, with the title in either script.
+fn titles(articles: &[Article], script: &Script) -> Vec<(usize, String, String)> {
     let mut titles = Vec::new();
     for (i, article) in articles.iter().enumerate() {
         let length = article.title.chars().count();
@@ -281,7 +306,17 @@ async fn measure_a_large_index() {
         }
     }
     let step = (titles.len() / 500).max(1);
-    let titles: Vec<_> = titles.into_iter().step_by(step).take(500).collect();
+    titles.into_iter().step_by(step).take(500).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes long: see README.md"]
+async fn measure_a_large_index() {
+    let large = Large::index().await;
+    let (articles, world) = (&large.articles, &large.world);
+    let script = Script(traditional());
+    let titles = titles(articles, &script);
+
     let mut hits: BTreeMap<String, Hits> = BTreeMap::new();
     let mut times = Vec::new();
     let engine = world.engine.process();
@@ -334,7 +369,6 @@ async fn measure_a_large_index() {
         let mut times = Vec::new();
         let begun = Instant::now();
         for some in words.chunks(at_once) {
-            let world = &world;
             let answers = some.iter().map(|word| async move {
                 let begun = Instant::now();
                 world.search(&["staff"], word).await;
@@ -350,7 +384,17 @@ async fn measure_a_large_index() {
         );
     }
 
-    long_questions(&world, &articles).await;
+    long_questions(world, articles).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes long: see README.md"]
+async fn measure_changes_in_a_large_index() {
+    let Large {
+        articles,
+        shelf,
+        mut world,
+    } = Large::index().await;
 
     // From an edit to its being found, wherever it falls between two looks.
     let mut edits = Vec::new();
@@ -377,43 +421,34 @@ async fn measure_a_large_index() {
         load()
     );
 
-    // A change that reaches a fifth of all documents.
-    let changed = many / 5;
+    // A change that reaches a fifth of all documents. Not before the last of
+    // the others has reached the engine.
+    while unsettled(&world) > 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let titles = titles(&articles, &Script(traditional()));
+    let changed = articles.len() / 5;
     let begun = Instant::now();
     shelf.set_access_of((0..changed).map(id), groups(&["board"]));
+    while unsettled(&world) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let known = begun.elapsed();
     let mut times = Vec::new();
-    let mut known = None;
-    loop {
-        let unsettled = world
-            .service()
-            .catalog
-            .read()
-            .unwrap()
-            .unsettled("shelf")
-            .access
-            .len();
-        if unsettled > 0 && known.is_none() {
-            known = Some(begun.elapsed());
-        }
-        if known.is_some() {
-            let word = words[times.len() % words.len()];
-            let begun = Instant::now();
-            world.search(&["staff"], word).await;
-            times.push(begun.elapsed());
-            if unsettled == 0 {
-                break;
-            }
-        }
+    while unsettled(&world) > 0 {
+        let (_, title, _) = &titles[times.len() % titles.len()];
+        let begun = Instant::now();
+        world.search(&["staff"], title).await;
+        times.push(begun.elapsed());
     }
     println!(
         "{changed} documents lose readers: known after {:.1?}, in the engine after {:.1?}; searches meanwhile: {} {}",
-        known.unwrap(),
+        known,
         begun.elapsed(),
         spread(times),
         load()
     );
 
-    let mut world = world;
     let begun = Instant::now();
     world.restart().await;
     println!(
