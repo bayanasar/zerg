@@ -535,7 +535,7 @@ fn ask_port(
         }
     )?;
     // 8443 for 443 and 8080 for 80, as is usual, or the next free one.
-    let usual = if wanted == 80 { 8080 } else { 8443 };
+    let usual = if name == "https" { 8443 } else { 8080 };
     let offer = (usual..=u16::MAX).find(|p| free(*p)).unwrap_or(usual);
     ask_until(
         input,
@@ -795,6 +795,19 @@ mod tests {
         assert!(out.contains("that must be a port no program uses"), "{out}");
         assert!(out.contains("Port for https [8444]: "), "{out}");
         assert!(a.public_url("wiki").ends_with(":8444"));
+    }
+
+    #[test]
+    fn a_port_that_was_moved_before_moves_to_the_usual_one() {
+        let about = Asking {
+            taken: vec![18080, 18443],
+            ..Asking::default()
+        };
+        let mut before = Answers::default();
+        before.entry.http_port = 18080;
+        before.entry.https_port = 18443;
+        let (a, _) = asked(&with_ports(&["", ""]), &about, before);
+        assert_eq!((a.entry.https_port, a.entry.http_port), (8443, 8080));
     }
 
     #[test]
