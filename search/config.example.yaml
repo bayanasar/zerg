@@ -1,0 +1,81 @@
+# The configuration of zerg-search. Every field is here; those with a default
+# show it, and can be left out. Secrets are never in this file, only the paths
+# of the files that hold them.
+
+# Where the service answers. In a container: 0.0.0.0:7710. It speaks plain
+# HTTP: put it behind the reverse proxy that holds your certificate.
+listen: 127.0.0.1:7710
+
+# The search engine. Nothing but this service should be able to reach it:
+# whoever holds its key can read every document.
+engine:
+  url: http://meilisearch:7700
+  key_file: /run/secrets/search-master-key
+  # The name of the index. The service also uses <name>-notes.
+  index: documents
+
+# The company's login: any OpenID Connect provider.
+login:
+  # Exactly as the provider writes it in its tokens.
+  issuer: https://login.example.com/realms/company
+  # The clients whose tokens are accepted: the portal, or the proxy that signs
+  # people in. A token issued for any other client is refused.
+  audience: [entry]
+  # Where the provider's public keys are. Left out, it is found through the
+  # issuer's address; give it when the service reaches the provider by another
+  # address than people do.
+  jwks_url: http://login:8080/realms/company/protocol/openid-connect/certs
+  # The claims that hold the person's lasting id and their groups.
+  person_claim: sub
+  groups_claim: groups
+
+# A certificate authority to trust besides the public ones, for sources and a
+# login with certificates of your own.
+ca_file: null
+
+# When a source, and with it who may read what, has not been read for this
+# long, all of it is left out of the results until it has.
+hide_after_seconds: 300
+
+# What reading one file may take. Beyond that the file is found by its name
+# only.
+files:
+  largest_mib: 50
+  time_limit_seconds: 60
+  memory_limit_mib: 1024
+  # Files read at once.
+  at_once: 2
+
+sources:
+  - kind: bookstack
+    # Small letters, digits and dashes. Results carry it. A source that is
+    # renamed is indexed again.
+    name: wiki
+    url: http://bookstack
+    # The address people open, if it is another.
+    public_url: https://wiki.example.com
+    # ID:SECRET of an API token of a user with the admin role.
+    token_file: /run/secrets/search-wiki-token
+    every_seconds: 15
+    # A role whose members may not use the wiki, if you keep one for people
+    # who are signed in but were never let in.
+    barred_role: null
+
+  - kind: s3
+    name: files
+    endpoint: http://objects:9000
+    region: us-east-1
+    bucket: documents
+    # true: the bucket's name is part of the host name, not of the path.
+    bucket_in_host: false
+    # A key that may list and read this bucket, and nothing else.
+    access_key_file: /run/secrets/search-files-access-key
+    secret_key_file: /run/secrets/search-files-secret-key
+    # Only the objects under this prefix.
+    prefix: ""
+    # Where a person opens a file, with {key} for its place in the bucket.
+    # Left out, results have no link.
+    link: https://files.example.com/{key}
+    # Who may read which files: see readers.example.yaml.
+    readers_file: /etc/zerg-search/readers.yaml
+    every_seconds: 60
