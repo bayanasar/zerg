@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
 publish = false
-description = "Zerg's installer: a read-only preflight, a plan of what an install would change, and the files it runs from"
+description = "Zerg's installer: it plans, brings up, checks, backs up and restores the base tier on one machine"
 
 [[bin]]
 name = "zerg"
@@ -18,3 +18,9 @@ serde_json = "1"
 serde_norway = "0.9"
 sha2 = "0.11"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+
+# An install is brought up and checked inside the Linux it runs in. On
+# Windows the same program makes the plan, and needs none of these there.
+[target.'cfg(unix)'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }

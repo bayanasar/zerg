@@ -7,15 +7,14 @@
 //! starts no service.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use sysinfo::{Disks, System};
 
 use crate::facts::*;
+use crate::process::{self, Group, Output};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -162,8 +161,8 @@ fn containers(unknown: &mut BTreeMap<String, String>) -> Containers {
     };
     // Podman has no daemon; its client's own version is enough, and running
     // `podman version` could make its storage on first use.
-    if !run("docker", &["--version"]).is_some_and(|o| o.ok) {
-        if run("podman", &["--version"]).is_some_and(|o| o.ok) {
+    if !run("docker", &["--version"]).is_some_and(|o| o.ok()) {
+        if run("podman", &["--version"]).is_some_and(|o| o.ok()) {
             found.runtime = Some("podman".into());
         }
         return found;
@@ -171,7 +170,7 @@ fn containers(unknown: &mut BTreeMap<String, String>) -> Containers {
     found.runtime = Some("docker".into());
     // The plugin answers by itself, without the daemon.
     found.compose_version = run("docker", &["compose", "version", "--short"])
-        .filter(|o| o.ok)
+        .filter(|o| o.ok())
         .map(|o| o.stdout.trim().to_string())
         .filter(|v| !v.is_empty());
     // Asking Docker's daemon can start it, when systemd listens on its
@@ -191,9 +190,9 @@ fn containers(unknown: &mut BTreeMap<String, String>) -> Containers {
         return found;
     };
     found.server_version =
-        (out.ok && !out.stdout.trim().is_empty()).then(|| out.stdout.trim().to_string());
-    found.denied = !out.ok && out.stderr.to_lowercase().contains("permission denied");
-    if !out.ok && !found.denied {
+        (out.ok() && !out.stdout.trim().is_empty()).then(|| out.stdout.trim().to_string());
+    found.denied = !out.ok() && out.stderr.to_lowercase().contains("permission denied");
+    if !out.ok() && !found.denied {
         unknown.insert(
             "containers".into(),
             format!("`docker version` failed: {}", first_line(&out.stderr)),
@@ -263,101 +262,13 @@ pub fn reachable(target: &str) -> bool {
         .any(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).is_ok())
 }
 
-/// What a reporting command printed.
-pub(crate) struct Output {
-    pub ok: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-/// Runs a command that only reports, with no input and a time limit.
-/// `None` when it is not there or did not finish in time. On Unix it runs
-/// in a process group of its own, and a command that hangs is stopped with
-/// all it started, so preflight leaves nothing of its own running.
+/// Runs a command that only reports, with no input and a time limit, and
+/// stops whatever it leaves running, so preflight leaves nothing of its own
+/// behind. `None` when it is not there or did not finish in time.
 pub(crate) fn run(program: &str, args: &[&str]) -> Option<Output> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().ok()?;
-    let (tx, rx) = mpsc::channel();
-    for (n, mut pipe) in [
-        (0, Box::new(child.stdout.take()?) as Box<dyn Read + Send>),
-        (1, Box::new(child.stderr.take()?) as Box<dyn Read + Send>),
-    ] {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = pipe.read_to_end(&mut b);
-            let _ = tx.send((n, b));
-        });
-    }
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => break None,
-        }
-    };
-    // Whatever the command left behind is stopped with it: a helper that
-    // still holds its output open would keep the readers waiting.
-    stop_group(&mut child);
-    let status = status?;
-    let mut out = [Vec::new(), Vec::new()];
-    for _ in 0..2 {
-        let (n, b) = rx.recv_timeout(Duration::from_secs(2)).ok()?;
-        out[n] = b;
-    }
-    Some(Output {
-        ok: status.success(),
-        stdout: decode(&out[0]),
-        stderr: decode(&out[1]),
-    })
-}
-
-#[cfg(unix)]
-fn stop_group(child: &mut std::process::Child) {
-    // The group's id is the child's: it was made its own group's leader.
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn stop_group(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Decodes a command's output: UTF-16LE when it starts with a byte-order
-/// mark or looks like it (`wsl.exe` writes that), UTF-8 otherwise.
-pub(crate) fn decode(bytes: &[u8]) -> String {
-    let utf16 = bytes.starts_with(&[0xff, 0xfe])
-        || (bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[1] == 0 && bytes[3] == 0);
-    if utf16 {
-        let start = if bytes.starts_with(&[0xff, 0xfe]) {
-            2
-        } else {
-            0
-        };
-        let units: Vec<u16> = bytes[start..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
+    command.args(args);
+    process::run(command, b"", COMMAND_TIMEOUT, Group::Own).ok()
 }
 
 /// The first line of a command's message, with any credentials in a URL
@@ -375,32 +286,10 @@ pub(crate) fn first_line(s: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn utf16_output_is_decoded() {
-        let s: Vec<u8> = "WSL 2"
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
-        assert_eq!(decode(&s), "WSL 2");
-        let mut bom = vec![0xff, 0xfe];
-        bom.extend_from_slice(&s);
-        assert_eq!(decode(&bom), "WSL 2");
-        assert_eq!(decode("plain".as_bytes()), "plain");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_helper_left_holding_the_output_is_stopped() {
-        let start = Instant::now();
-        let out = run("sh", &["-c", "sleep 60 & echo started"]).unwrap();
-        assert!(out.ok);
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_command_that_hangs_is_given_up_on() {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         assert!(run("sh", &["-c", "sleep 60"]).is_none());
         assert!(start.elapsed() < COMMAND_TIMEOUT + Duration::from_secs(5));
     }

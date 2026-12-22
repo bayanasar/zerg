@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! For the tests: an engine, and in it a login, that only remember what
+//! they are asked, and an entry that answers as theirs would.
+//! With them an install's order, and what it does when something fails, are
+//! tested without starting anything.
+
+use std::cell::{RefCell, RefMut};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::rc::Rc;
+
+use serde_json::{json, Value};
+
+use crate::answers::{Answers, FirstAdmin};
+use crate::blueprint::Blueprint;
+use crate::engine::{Engine, Seen};
+use crate::manifest::Manifest;
+use crate::network::{Block, Subnet};
+use crate::process::Output;
+use crate::verify::{Page, Web};
+
+/// A certificate made for the tests, whose key was thrown away.
+pub const CA: &str = include_str!("../tests/data/ca.crt");
+
+/// Answers an install can be made from.
+pub fn answers() -> Answers {
+    Answers {
+        organisation: Some("Acme".into()),
+        first_admin: Some(FirstAdmin {
+            name: "Wang Fang".into(),
+            address: "wang.fang@acme.example".into(),
+        }),
+        images: BTreeMap::from([("lair".to_string(), "registry.example/lair:1.0".to_string())]),
+        ..Answers::default()
+    }
+}
+
+pub fn blueprint(a: &Answers) -> Blueprint {
+    Blueprint::new(&Manifest::base(), a, Subnet::DEFAULT).unwrap()
+}
+
+#[derive(Default)]
+pub struct World {
+    /// Everything it was asked to do, in order; not what it was only asked.
+    pub log: Vec<String>,
+    pub images: BTreeSet<String>,
+    pub seen: BTreeMap<String, Seen>,
+    /// What is in the way of what: the start of a line of the log, and what
+    /// is said on standard error then.
+    pub broken: BTreeMap<String, String>,
+    /// Containers that do not come up, as they are seen then.
+    pub sick: BTreeMap<String, Seen>,
+    pub messages: BTreeMap<String, String>,
+    pub login: Login,
+    /// Pages the entry answers with instead of those that work.
+    pub pages: BTreeMap<String, Page>,
+}
+
+/// What the login has in its database.
+#[derive(Default)]
+pub struct Login {
+    pub clients: BTreeMap<String, Client>,
+    pub admin: Option<String>,
+    /// Exit codes it gives before it does what it is asked.
+    pub codes: VecDeque<i32>,
+    /// What it says instead of an answer.
+    pub says: Option<String>,
+    /// What it was told last, and the tokens that came with it.
+    pub told: Value,
+    pub tokens: Vec<String>,
+    made: u32,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub id: String,
+    pub secret: String,
+    pub hook: bool,
+}
+
+pub struct Fake {
+    services: BTreeSet<String>,
+    jobs: BTreeSet<String>,
+    world: RefCell<World>,
+}
+
+pub fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+    Output {
+        code: Some(code),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    }
+}
+
+impl Fake {
+    pub fn new(b: &Blueprint) -> Fake {
+        Fake {
+            services: b.services.clone(),
+            jobs: b.jobs.clone(),
+            world: RefCell::default(),
+        }
+    }
+
+    pub fn world(&self) -> RefMut<'_, World> {
+        self.world.borrow_mut()
+    }
+
+    /// The log since the last time.
+    pub fn log(&self) -> Vec<String> {
+        std::mem::take(&mut self.world().log)
+    }
+
+    fn act(&self, line: String) -> Result<(), Output> {
+        let mut w = self.world();
+        let broken = w
+            .broken
+            .iter()
+            .find(|(what, _)| line.starts_with(what.as_str()))
+            .map(|(_, why)| output(1, "", why));
+        w.log.push(line);
+        broken.map_or(Ok(()), Err)
+    }
+}
+
+impl Login {
+    fn apply(&mut self, rotate: &[&str], input: &str) -> Output {
+        if let Some(code) = self.codes.pop_front() {
+            return output(code, "", "lair: something is wrong\nlair: this is why\n");
+        }
+        if let Some(says) = &self.says {
+            return output(0, says, "");
+        }
+        let mut lines = input.lines();
+        self.told = serde_json::from_str(lines.next().unwrap()).unwrap();
+        self.tokens = lines.map(str::to_string).collect();
+        let first_admin = self.admin.is_none().then(|| {
+            self.admin = Some("mem_1".into());
+            json!({"member": "mem_1", "setup_link": "https://login/login/setup#token=lst_1"})
+        });
+        let services: Vec<Value> = self.told["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let key = s["key"].as_str().unwrap();
+                let new = !self.clients.contains_key(key);
+                if new || rotate.contains(&key) {
+                    self.made += 1;
+                    let id = match self.clients.get(key) {
+                        Some(c) => c.id.clone(),
+                        None => format!("svc_{key}_{}", self.made),
+                    };
+                    let hook = self.clients.get(key).is_some_and(|c| c.hook);
+                    let secret = format!("secret-of-{key}-number-{}", self.made);
+                    self.clients
+                        .insert(key.to_string(), Client { id, secret, hook });
+                }
+                let c = self.clients.get_mut(key).unwrap();
+                c.hook |= s.get("hook").is_some();
+                json!({
+                    "key": key,
+                    "client_id": c.id,
+                    "client_secret": (new || rotate.contains(&key)).then_some(&c.secret),
+                    "hook": c.hook.then_some("unchanged"),
+                })
+            })
+            .collect();
+        output(
+            0,
+            &json!({"first_admin": first_admin, "services": services, "not_in_manifest": []})
+                .to_string(),
+            "",
+        )
+    }
+}
+
+impl Engine for Fake {
+    fn seen(&self) -> Result<Vec<Seen>, String> {
+        Ok(self.world().seen.values().cloned().collect())
+    }
+
+    fn networks(&self) -> Result<Vec<Block>, String> {
+        Ok(vec![Block::parse("172.17.0.0/16").unwrap()])
+    }
+
+    fn has_image(&self, image: &str) -> Result<bool, String> {
+        Ok(self.world().images.contains(image))
+    }
+
+    fn pull(&self, image: &str) -> Result<Output, String> {
+        if let Err(broken) = self.act(format!("pull {image}")) {
+            return Ok(broken);
+        }
+        self.world().images.insert(image.to_string());
+        Ok(output(0, "", ""))
+    }
+
+    fn up(&self, containers: &[&str]) -> Result<Output, String> {
+        if let Err(broken) = self.act(format!("up {}", containers.join(" "))) {
+            return Ok(broken);
+        }
+        let mut w = self.world();
+        for (job, name) in self
+            .services
+            .iter()
+            .map(|s| (false, s))
+            .chain(self.jobs.iter().map(|j| (true, j)))
+            .filter(|(_, n)| containers.is_empty() || containers.contains(&n.as_str()))
+        {
+            let seen = w.sick.get(name).cloned().unwrap_or(Seen {
+                name: name.clone(),
+                state: if job { "exited" } else { "running" }.into(),
+                health: if job { "" } else { "healthy" }.into(),
+                exit_code: 0,
+                ports: Vec::new(),
+                dir: String::new(),
+            });
+            w.seen.insert(name.clone(), seen);
+        }
+        Ok(output(0, "", ""))
+    }
+
+    fn down(&self) -> Result<Output, String> {
+        let _ = self.act("down".into());
+        self.world().seen.clear();
+        Ok(output(0, "", ""))
+    }
+
+    fn task(&self, container: &str, args: &[&str], input: &[u8]) -> Result<Output, String> {
+        let line = [&["task", container], args].concat().join(" ");
+        if let Err(broken) = self.act(line) {
+            return Ok(broken);
+        }
+        let rotate: Vec<&str> = args.iter().copied().filter(|a| *a != "--rotate").collect();
+        let input = std::str::from_utf8(input).unwrap();
+        Ok(self.world().login.apply(&rotate, input))
+    }
+
+    fn exec(&self, container: &str, command: &[&str], _: &[u8]) -> Result<Output, String> {
+        // What only asks is not in the log.
+        if let ["cat", _] = command {
+            return Ok(output(0, CA, ""));
+        }
+        if let Err(broken) = self.act(format!("exec {container} {}", command.join(" "))) {
+            return Ok(broken);
+        }
+        Ok(match command {
+            ["lair", "setup-link", member] => output(
+                0,
+                &format!("https://login/login/setup#token={member}\n"),
+                "",
+            ),
+            [.., "/zerg/zerg.php", "token"] => output(0, "{\"token\": \"an-id:a-secret\"}\n", ""),
+            _ => output(0, "", ""),
+        })
+    }
+
+    fn logs(&self, container: &str, _: u32) -> String {
+        self.world()
+            .messages
+            .get(container)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn out_of_memory(&self, container: &str) -> bool {
+        self.world()
+            .messages
+            .get(container)
+            .is_some_and(|m| m == "killed for memory")
+    }
+}
+
+impl Engine for Rc<Fake> {
+    fn seen(&self) -> Result<Vec<Seen>, String> {
+        (**self).seen()
+    }
+    fn networks(&self) -> Result<Vec<Block>, String> {
+        (**self).networks()
+    }
+    fn has_image(&self, image: &str) -> Result<bool, String> {
+        (**self).has_image(image)
+    }
+    fn pull(&self, image: &str) -> Result<Output, String> {
+        (**self).pull(image)
+    }
+    fn up(&self, containers: &[&str]) -> Result<Output, String> {
+        (**self).up(containers)
+    }
+    fn down(&self) -> Result<Output, String> {
+        (**self).down()
+    }
+    fn task(&self, container: &str, args: &[&str], input: &[u8]) -> Result<Output, String> {
+        (**self).task(container, args, input)
+    }
+    fn exec(&self, container: &str, command: &[&str], input: &[u8]) -> Result<Output, String> {
+        (**self).exec(container, command, input)
+    }
+    fn logs(&self, container: &str, lines: u32) -> String {
+        (**self).logs(container, lines)
+    }
+    fn out_of_memory(&self, container: &str) -> bool {
+        (**self).out_of_memory(container)
+    }
+}
+
+/// The entry of an install where everything works, but for the pages its
+/// engine's [`World`] has instead.
+pub struct Entry {
+    pub engine: Rc<Fake>,
+    pub names: BTreeMap<String, Vec<IpAddr>>,
+    pub asked: RefCell<Vec<(IpAddr, String)>>,
+    pages: BTreeMap<String, Page>,
+}
+
+pub fn page(status: u16, location: Option<&str>, text: &str) -> Page {
+    Page {
+        status,
+        location: location.map(str::to_string),
+        text: text.into(),
+    }
+}
+
+pub fn here() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// Another machine, whose certificate is its own.
+pub fn elsewhere() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))
+}
+
+impl Entry {
+    pub fn new(b: &Blueprint, engine: Rc<Fake>) -> Entry {
+        let a = &b.answers;
+        let start = a.start_url();
+        let mut pages = BTreeMap::from([
+            (start.clone(), page(200, None, "<html>")),
+            (format!("{start}/ca.crt"), page(200, None, CA)),
+            (a.public_url_of(&a.portal_domain), page(200, None, "<html>")),
+        ]);
+        for r in &b.routes {
+            let url = &r.url;
+            let sign_in = format!("{url}/login");
+            if r.login {
+                pages.insert(url.clone(), page(302, Some("/login"), ""));
+                pages.insert(sign_in, page(200, None, "<html>"));
+                let of_itself = json!({"issuer": url, "jwks_uri": format!("{url}/keys")});
+                pages.insert(
+                    format!("{url}/.well-known/openid-configuration"),
+                    page(200, None, &of_itself.to_string()),
+                );
+                let keys = json!({"keys": [{"kid": "1"}]}).to_string();
+                pages.insert(format!("{url}/keys"), page(200, None, &keys));
+            } else if r.console {
+                // First to where the console is, and there to the login.
+                pages.insert(url.clone(), page(302, Some("/console/"), ""));
+                let sign_in = format!("/oauth2/sign_in?rd={url}/console/");
+                pages.insert(format!("{url}/console/"), page(302, Some(&sign_in), ""));
+            } else {
+                pages.insert(url.clone(), page(302, Some("/login"), ""));
+                pages.insert(sign_in, page(200, None, "<html>"));
+            }
+        }
+        Entry {
+            engine,
+            names: b.names().into_iter().map(|n| (n, vec![here()])).collect(),
+            asked: RefCell::default(),
+            pages,
+        }
+    }
+}
+
+impl Web for Entry {
+    fn look_up(&self, name: &str) -> Vec<IpAddr> {
+        self.names.get(name).cloned().unwrap_or_default()
+    }
+
+    fn ask(&self, at: IpAddr, url: &str, form: Option<&[(&str, &str)]>) -> Result<Page, String> {
+        self.asked.borrow_mut().push((at, url.to_string()));
+        if at == elsewhere() {
+            return Err("it answers with a certificate that is not this install's".into());
+        }
+        let world = self.engine.world();
+        if let Some(form) = form {
+            let field = |name: &str| form.iter().find(|(n, _)| *n == name).unwrap().1;
+            let known = world
+                .login
+                .clients
+                .values()
+                .any(|c| c.id == field("client_id") && c.secret == field("client_secret"));
+            let error = if known {
+                "invalid_grant"
+            } else {
+                "invalid_client"
+            };
+            return Ok(page(400, None, &json!({"error": error}).to_string()));
+        }
+        world
+            .pages
+            .get(url)
+            .or(self.pages.get(url))
+            .cloned()
+            .ok_or_else(|| format!("no page for {url}"))
+    }
+
+    fn fingerprint(&self) -> String {
+        "AA:BB".into()
+    }
+}

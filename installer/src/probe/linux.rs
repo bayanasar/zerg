@@ -104,7 +104,7 @@ fn resolv_conf(text: &str) -> (Vec<String>, Vec<String>) {
 /// The realm the machine is joined to, if `realm list` names one.
 fn realm(unknown: &mut BTreeMap<String, String>) -> Option<String> {
     let out = run("realm", &["list", "--name-only"])?;
-    if !out.ok {
+    if !out.ok() {
         unknown.insert(
             "domain".into(),
             format!("`realm list` failed: {}", first_line(&out.stderr)),
@@ -127,7 +127,7 @@ fn gpus(unknown: &mut BTreeMap<String, String>) -> Vec<Gpu> {
             "--format=csv,noheader,nounits",
         ],
     ) {
-        if out.ok {
+        if out.ok() {
             gpus.extend(nvidia_smi(&out.stdout));
         } else {
             unknown.insert(
@@ -140,7 +140,7 @@ fn gpus(unknown: &mut BTreeMap<String, String>) -> Vec<Gpu> {
         "rocm-smi",
         &["--showproductname", "--showmeminfo", "vram", "--json"],
     ) {
-        if out.ok {
+        if out.ok() {
             gpus.extend(rocm_smi(&out.stdout));
         } else {
             unknown.insert(
@@ -225,13 +225,13 @@ fn rocm_smi(json: &str) -> Vec<Gpu> {
 
 fn time_sync(unknown: &mut BTreeMap<String, String>) -> TimeSync {
     if let Some(out) = run("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
-        if out.ok {
+        if out.ok() {
             let synced = out.stdout.trim() == "yes";
             let source = run(
                 "timedatectl",
                 &["show-timesync", "-p", "ServerName", "--value"],
             )
-            .filter(|o| o.ok && !o.stdout.trim().is_empty())
+            .filter(|o| o.ok() && !o.stdout.trim().is_empty())
             .map(|o| o.stdout.trim().to_string());
             return TimeSync {
                 synchronized: Some(synced),
@@ -240,7 +240,7 @@ fn time_sync(unknown: &mut BTreeMap<String, String>) -> TimeSync {
         }
     }
     if let Some(out) = run("chronyc", &["-n", "tracking"]) {
-        if out.ok {
+        if out.ok() {
             let source = out
                 .stdout
                 .lines()

@@ -1,49 +1,107 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Zerg's installer. v0 does the first two steps of
-//! preflight → plan → a person agrees → apply → verify → rollback:
-//! `preflight` reads the machine and changes nothing; `plan` says what an
-//! install would change. `render` writes the files an install runs from,
-//! without running them. The later steps exist as commands and say they
-//! are not there yet.
+//! Zerg's installer: preflight → plan → a person agrees → apply → verify.
+//! `preflight` reads the machine and changes nothing; `plan` says
+//! what an install would change; `setup` asks the questions, does both, and
+//! goes on to `apply` if the person agrees, which brings the services up and
+//! waits until they work.
+
+// On Windows the program makes the plan and stops there: what brings an
+// install up is compiled for it, so that it stays able to, and never run.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 mod answers;
+mod apply;
+mod blueprint;
+mod browser;
+mod commands;
+mod engine;
 mod facts;
+#[cfg(test)]
+mod fake;
 mod files;
+mod install;
+mod lair;
 mod manifest;
 mod network;
 mod plan;
 mod probe;
+mod process;
 mod render;
 mod secrets;
 mod start_page;
+mod verify;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
-use answers::{Answers, Asking};
+use answers::Answers;
 use facts::Facts;
 use manifest::Manifest;
 use network::Subnet;
 
-/// Exit codes: 0 done; 1 failed; 3 not in this version; 4 a plan was made
-/// and something blocks the install.
-const NOT_YET: u8 = 3;
+/// Exit codes: 0 done; 1 failed, or a check did not pass; 2 the command
+/// line is wrong; 4 something on the machine or in the answers blocks the
+/// install, and nothing was changed.
+const FAILED: u8 = 1;
 const BLOCKED: u8 = 4;
 
 #[derive(Parser)]
-#[command(version, about = "Zerg's installer: preflight, plan and render (v0)")]
+#[command(
+    version,
+    about = "Zerg's installer: it plans, brings up, and checks the base tier on one machine"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
 }
 
+/// The directory of an install: its answers, its settings and its secrets.
+#[derive(Args)]
+struct Dir {
+    /// The directory of the install.
+    #[arg(long, default_value = ".")]
+    dir: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    /// Ask the questions, show the plan, and install if you agree.
+    ///
+    /// Writes answers.yaml, facts.json and plan.yaml. Run it again to
+    /// change an answer.
+    Setup {
+        #[command(flatten)]
+        dir: Dir,
+    },
+    /// Bring the install up, or in line with its answers, and wait until it
+    /// works.
+    ///
+    /// Run it again after a failure, or at any time: it does only what is
+    /// not done yet.
+    Apply {
+        #[command(flatten)]
+        dir: Dir,
+    },
+    /// Check that everything works, as the people who use it would find it.
+    Verify {
+        #[command(flatten)]
+        dir: Dir,
+        /// Do not check that the names lead here, as before the records
+        /// are made.
+        #[arg(long)]
+        skip_names: bool,
+    },
+    /// Make a new link with which the first administrator chooses a
+    /// password, when nobody else can let them in.
+    AdminLink {
+        #[command(flatten)]
+        dir: Dir,
+    },
     /// Read the machine, change nothing; write the facts as JSON.
     Preflight {
         /// Write the facts here instead of to standard output.
@@ -64,8 +122,7 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Write the files the services run from: a Compose project, its
-    /// configuration, and secrets made on this machine. Runs nothing.
+    /// Write the files the services run from, to read them. Runs nothing.
     Render {
         /// The stack manifest; the base tier's built-in one if not given.
         #[arg(long)]
@@ -76,18 +133,6 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Ask the questions, write the answers, run preflight and plan.
-    /// Writes answers.yaml, facts.json and plan.yaml into DIR.
-    Setup {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-    },
-    /// Not in v0.
-    Apply,
-    /// Not in v0.
-    Verify,
-    /// Not in v0.
-    Rollback,
 }
 
 fn main() -> ExitCode {
@@ -95,13 +140,17 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("zerg: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(FAILED)
         }
     }
 }
 
 fn run(cmd: Cmd) -> Result<u8, String> {
     match cmd {
+        Cmd::Setup { dir } => commands::setup(&dir.dir),
+        Cmd::Apply { dir } => commands::apply(&dir.dir),
+        Cmd::Verify { dir, skip_names } => commands::verify(&dir.dir, skip_names),
+        Cmd::AdminLink { dir } => commands::admin_link(&dir.dir),
         Cmd::Preflight { out, egress } => {
             announce(&egress);
             let facts = probe::preflight(&egress);
@@ -134,7 +183,8 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             let answers = Answers::from_yaml(&read(&answers)?)?;
             let r = render::render_to(&out, &manifest, &answers, Subnet::DEFAULT)?;
             eprintln!(
-                "Rendered {} services ({} containers) into {}: {} files, {} changed, and {} secrets made.",
+                "Rendered {} services ({} containers) into {}: {} files, {} changed, and {} secrets made.\n\
+                 `zerg apply` writes the same, and runs them.",
                 r.services.len(),
                 r.containers,
                 out.display(),
@@ -143,55 +193,6 @@ fn run(cmd: Cmd) -> Result<u8, String> {
                 r.secrets_made
             );
             Ok(0)
-        }
-        Cmd::Setup { dir } => {
-            // Nothing is tried on the network until the answers say what
-            // the install needs to reach.
-            let mut facts = probe::preflight(&[]);
-            eprint!("{}", facts_summary(&facts));
-            let stdin = io::stdin();
-            // On another run the questions offer what was answered before.
-            let file = dir.join("answers.yaml");
-            let before = match file.exists() {
-                true => Answers::from_yaml(&read(&file)?)?,
-                false => Answers::default(),
-            };
-            let answers = answers::ask(
-                &mut stdin.lock(),
-                &mut io::stderr(),
-                &Asking {
-                    windows: facts.os.family == "windows",
-                    taken: facts.listening_tcp.clone(),
-                    image_of: Manifest::base()
-                        .images_missing(&Answers::default())
-                        .next()
-                        .map(str::to_string),
-                },
-                before,
-            )
-            .map_err(|e| format!("setup: {e}"))?;
-            if let Some(endpoint) = answers.model_provider.endpoint() {
-                announce(&[endpoint.to_string()]);
-                facts
-                    .network
-                    .egress
-                    .insert(endpoint.to_string(), probe::reachable(endpoint));
-            }
-            let plan = plan::plan(&facts, &answers)?;
-            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            emit(Some(&dir.join("answers.yaml")), &answers.to_yaml())?;
-            emit(Some(&dir.join("facts.json")), &facts_json(&facts))?;
-            emit(Some(&dir.join("plan.yaml")), &plan.to_yaml())?;
-            eprint!("{}", plan.summary());
-            eprintln!(
-                "Wrote answers.yaml, facts.json and plan.yaml in {}. The same plan again:\n  zerg plan --facts facts.json --answers answers.yaml",
-                dir.display()
-            );
-            Ok(if plan.ready { 0 } else { BLOCKED })
-        }
-        Cmd::Apply | Cmd::Verify | Cmd::Rollback => {
-            eprintln!("zerg: not in this version; v0 has preflight, plan, render and setup");
-            Ok(NOT_YET)
         }
     }
 }

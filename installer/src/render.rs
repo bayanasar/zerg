@@ -36,7 +36,7 @@ const INTERNAL: &str = "zerg";
 /// The entry, and containers marked `egress`, are also on this one.
 const EDGE: &str = "edge";
 /// The job the renderer adds to make data directories and set their owners.
-const PREPARE: &str = "prepare";
+pub const PREPARE: &str = "prepare";
 /// The profile of the containers only the installer runs.
 const TASK: &str = "task";
 /// The label that holds the hash of what configures a container beside its
@@ -123,6 +123,13 @@ pub fn render(m: &Manifest, a: &Answers, network: Subnet) -> Result<Rendered, St
         }
     }
     Ok(Rendered { files, env })
+}
+
+/// Whether there is a [`PREPARE`] job: some data directory has an owner.
+pub fn prepares(m: &Manifest, a: &Answers) -> bool {
+    m.wanted(a)
+        .flat_map(|(_, c)| &c.mounts)
+        .any(|mt| mt.owner.is_some())
 }
 
 /// The secrets the services the answers keep use, by name.
@@ -790,12 +797,6 @@ mod tests {
     use crate::answers::Provider;
     use crate::files::Scratch;
 
-    /// The claim of a person's tokens that names their roles, the role of an
-    /// administrator, and how long the login's access tokens are good for.
-    const ROLES: &str = "roles";
-    const ADMIN: &str = "admin";
-    const ACCESS_TOKEN_SECONDS: u64 = 600;
-
     fn manifest() -> Manifest {
         Manifest::base()
     }
@@ -1051,8 +1052,8 @@ mod tests {
     #[test]
     fn only_administrators_get_past_forward_auth() {
         let env = environment("oauth2-proxy");
-        assert_eq!(env["OAUTH2_PROXY_OIDC_GROUPS_CLAIM"], ROLES);
-        assert_eq!(env["OAUTH2_PROXY_ALLOWED_GROUPS"], ADMIN);
+        assert_eq!(env["OAUTH2_PROXY_OIDC_GROUPS_CLAIM"], crate::lair::ROLES);
+        assert_eq!(env["OAUTH2_PROXY_ALLOWED_GROUPS"], crate::lair::ADMIN);
         // Said outright, or oauth2-proxy asks for one named groups as well.
         let scopes: Vec<&str> = env["OAUTH2_PROXY_SCOPE"].split(' ').collect();
         assert_eq!(scopes, ["openid", "email", "profile"]);
@@ -1084,7 +1085,7 @@ mod tests {
         assert!(refresh > 0 && refresh < expire);
         // With a token past its life, oauth2-proxy would end the session of
         // everyone, not refresh it.
-        assert!(refresh < ACCESS_TOKEN_SECONDS);
+        assert!(refresh < crate::lair::ACCESS_TOKEN_SECONDS);
     }
 
     #[test]
@@ -1094,7 +1095,8 @@ mod tests {
             env["GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH"],
             format!(
                 "contains({}[*] || `[]`, '{}') && 'GrafanaAdmin' || 'Viewer'",
-                ROLES, ADMIN
+                crate::lair::ROLES,
+                crate::lair::ADMIN
             )
         );
         assert_eq!(
@@ -1111,13 +1113,17 @@ mod tests {
     fn administrators_administer_the_wiki_until_they_no_longer_are() {
         let env = environment("bookstack");
         assert_eq!(env["OIDC_USER_TO_GROUPS"], "true");
-        assert_eq!(env["OIDC_GROUPS_CLAIM"], ROLES);
+        assert_eq!(env["OIDC_GROUPS_CLAIM"], crate::lair::ROLES);
         // BookStack's own way to take a role away takes those given in the
         // wiki too; the module does it for this one alone.
         assert_eq!(env["OIDC_REMOVE_FROM_GROUPS"], "false");
         let r = rendered(&manifest(), &answers());
         let module = &r.files["config/bookstack/functions.php"];
-        assert!(module.contains(&format!("!in_array('{}', $claims['{}']", ADMIN, ROLES)));
+        assert!(module.contains(&format!(
+            "!in_array('{}', $claims['{}']",
+            crate::lair::ADMIN,
+            crate::lair::ROLES
+        )));
         assert!(module.contains("getSystemRole('admin')"));
     }
 

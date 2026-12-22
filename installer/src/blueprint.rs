@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Everything an install is made of, and what bringing it up takes, worked
+//! out from the manifest and the answers before anything is done. It is a
+//! pure function of the two and the internal network, and holds no secret:
+//! it is kept, so that the next run can tell what it is about to change.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::answers::Answers;
+use crate::lair::Lair;
+use crate::manifest::{Kind, Login, Manifest, Role, Secret};
+use crate::network::Subnet;
+use crate::render::{self, needed_secrets, render, Rendered};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blueprint {
+    pub answers: Answers,
+    pub network: Subnet,
+    pub rendered: Rendered,
+    /// The secrets made for it on this machine.
+    pub secrets: Vec<Secret>,
+    /// Every image it runs.
+    pub images: BTreeSet<String>,
+    /// The containers that run all the time, and those that run once and
+    /// must end well.
+    pub services: BTreeSet<String>,
+    pub jobs: BTreeSet<String>,
+    /// Commands run in a container once it is healthy, by container: first
+    /// in those the login needs, then, with everything up, in the others.
+    pub first: BTreeMap<String, Vec<String>>,
+    pub then: BTreeMap<String, Vec<String>>,
+    pub lair: Lair,
+    pub entry: Entry,
+    pub routes: Vec<Route>,
+}
+
+/// Where the machine lets people in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub container: String,
+    /// The certificate every computer here must trust, in that container.
+    pub ca: Option<String>,
+}
+
+/// A service people reach, for the checks and the words at the end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub name: String,
+    pub url: String,
+    /// How the start page names it.
+    pub title: Option<String>,
+    /// Behind the entry's own check: an administrator's console.
+    pub console: bool,
+    pub login: bool,
+}
+
+impl Blueprint {
+    /// Every public name: the start page's, and each service's.
+    pub fn names(&self) -> Vec<String> {
+        std::iter::once(self.answers.portal_domain.clone())
+            .chain(self.routes.iter().map(|r| r.name.clone()))
+            .collect()
+    }
+
+    pub fn new(m: &Manifest, a: &Answers, network: Subnet) -> Result<Blueprint, String> {
+        let rendered = render(m, a, network)?;
+        let of = |kind: Kind| -> BTreeSet<String> {
+            m.wanted(a)
+                .filter(|(_, c)| c.kind == kind)
+                .map(|(_, c)| c.name.clone())
+                .collect()
+        };
+        let setups = |clients: bool| -> BTreeMap<String, Vec<String>> {
+            m.wanted(a)
+                .filter(|(_, c)| c.oidc.is_some() == clients)
+                .filter_map(|(_, c)| Some((c.name.clone(), c.setup.clone()?)))
+                .collect()
+        };
+        let (_, entry) = m.with_role(Role::Entry).expect("a validated manifest");
+        let mut jobs = of(Kind::Job);
+        if render::prepares(m, a) {
+            jobs.insert(render::PREPARE.into());
+        }
+        Ok(Blueprint {
+            answers: a.clone(),
+            network,
+            rendered,
+            secrets: needed_secrets(m, a).into_iter().cloned().collect(),
+            images: m.wanted(a).filter_map(|(_, c)| m.image(c, a)).collect(),
+            services: of(Kind::Service),
+            jobs,
+            first: setups(false),
+            then: setups(true),
+            lair: Lair::new(m, a)?,
+            entry: Entry {
+                container: entry.name.clone(),
+                ca: entry.tls.as_ref().map(|t| t.acme_ca_root.clone()),
+            },
+            routes: render::routes(m, a)
+                .map(|(c, r)| Route {
+                    name: format!("{}.{}", r.host, a.portal_domain),
+                    url: a.public_url(&r.host),
+                    title: r.page.as_ref().map(|p| p.title.clone()),
+                    console: r.login == Login::ForwardAuth,
+                    login: c.role == Some(Role::Login),
+                })
+                .collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{answers, blueprint};
+
+    /// As the first version of this installer keeps it in `history/`. It is
+    /// on machines out there: what no longer reads it cannot change those
+    /// installs. A new field needs a default.
+    const KEPT: &str = r#"{
+      "answers": {
+        "version": 1,
+        "tier": "base",
+        "portal_domain": "zerg.example.com",
+        "organisation": "Acme",
+        "first_admin": { "name": "Wang Fang", "address": "wang.fang@example.com" },
+        "data_dir": "/srv/zerg",
+        "backup_dir": "/mnt/backup",
+        "model_provider": "none",
+        "office": false,
+        "windows_landing": "auto",
+        "images": { "lair": "registry.example.com/lair:1.0" }
+      },
+      "network": "172.31.250.0/24",
+      "rendered": {
+        "files": { "compose.yaml": "name: zerg\n" },
+        "env": { "grafana": { "GF_SECURITY_ADMIN_PASSWORD": "grafana-admin-password" } }
+      },
+      "secrets": [
+        { "name": "grafana-admin-password", "format": "alnum", "length": 24 },
+        { "name": "wiki-app-key", "format": "laravel-key", "length": null }
+      ],
+      "images": ["docker.io/library/caddy:2.11.9"],
+      "services": ["caddy", "lair"],
+      "jobs": ["lair-migrate"],
+      "first": { "postgres": ["sh", "/zerg/databases.sh"] },
+      "then": {},
+      "lair": {
+        "container": "lair",
+        "task": "lair-apply",
+        "needs": ["postgres"],
+        "setup": {
+          "version": 1,
+          "tenant": { "name": "Acme" },
+          "domains": ["example.com"],
+          "first_admin": { "name": "Wang Fang", "address": "wang.fang@example.com" },
+          "key_file": "/var/lib/lair/master.key",
+          "services": [
+            {
+              "key": "wiki",
+              "name": "Wiki",
+              "kind": "bookstack",
+              "redirect_uris": ["https://wiki.zerg.example.com/oidc/callback"],
+              "post_logout_uris": [],
+              "first_party": true,
+              "id_token_alg": "RS256"
+            }
+          ]
+        },
+        "hooks": [
+          { "key": "wiki", "container": "bookstack", "url": "http://bookstack", "command": ["php"] }
+        ]
+      },
+      "entry": { "container": "caddy", "ca": "/ca-certs/root_ca.crt" },
+      "routes": [
+        {
+          "name": "login.zerg.example.com",
+          "url": "https://login.zerg.example.com",
+          "title": "Your account",
+          "console": false,
+          "login": true
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn one_kept_by_the_first_version_can_still_be_read() {
+        let b: Blueprint = serde_json::from_str(KEPT).unwrap();
+        assert_eq!(b.names(), ["zerg.example.com", "login.zerg.example.com"]);
+        assert_eq!(b.answers.project, "zerg");
+    }
+
+    #[test]
+    fn it_is_the_same_once_kept_and_read() {
+        let b = blueprint(&answers());
+        let text = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<Blueprint>(&text).unwrap(), b);
+    }
+}

@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use crate::files::{self, make_private_dir, Mode};
 use crate::manifest::{Secret, SecretFormat};
 
+/// What stands in a message where a secret was.
+const HIDDEN: &str = "[hidden]";
+
 pub struct Secrets {
     dir: PathBuf,
     values: BTreeMap<String, String>,
@@ -76,6 +79,24 @@ impl Secrets {
         files::write(&self.dir.join(name), value, Mode::Private)?;
         self.values.insert(name.to_string(), value.to_string());
         Ok(())
+    }
+
+    /// `text` with every secret in it hidden: what other programs print
+    /// goes through here before a person or a file sees it.
+    pub fn hide(&self, text: &str) -> String {
+        // The longest first: one that holds another goes whole.
+        let mut values: Vec<&str> = self
+            .values
+            .iter()
+            // An id says which client it is, and opens nothing.
+            .filter(|(name, _)| !(name.starts_with("login-client-") && name.ends_with("-id")))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| v.len() >= 8)
+            .collect();
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        values
+            .into_iter()
+            .fold(text.to_string(), |t, v| t.replace(v, HIDDEN))
     }
 }
 
@@ -190,5 +211,19 @@ mod tests {
         fs::write(dir.join(".b.part"), "").unwrap();
         let (s, _) = Secrets::open(&dir, &[]).unwrap();
         assert_eq!(s.get("a"), Some("from an editor"));
+    }
+
+    #[test]
+    fn messages_lose_every_secret() {
+        let dir = Scratch::new("secrets-hide");
+        let (mut s, _) = Secrets::open(&dir, &[]).unwrap();
+        s.keep("long", "abcdefgh-ijklmnop").unwrap();
+        s.keep("inside-it", "abcdefgh").unwrap();
+        s.keep(&client_id("wiki"), "app_0123456789").unwrap();
+        s.keep(&client_secret("wiki"), "9876543210").unwrap();
+        assert_eq!(
+            s.hide("x abcdefgh-ijklmnop y abcdefgh z 9876543210 app_0123456789"),
+            "x [hidden] y [hidden] z [hidden] app_0123456789"
+        );
     }
 }

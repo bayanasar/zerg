@@ -87,7 +87,7 @@ pub fn fill(facts: &mut Facts, unknown: &mut BTreeMap<String, String>) {
         ],
     );
     let answer = match out {
-        Some(o) if o.ok => match serde_json::from_str::<Answer>(o.stdout.trim()) {
+        Some(o) if o.ok() => match serde_json::from_str::<Answer>(o.stdout.trim()) {
             Ok(a) => a,
             Err(e) => {
                 unknown.insert(
@@ -152,7 +152,7 @@ pub fn fill(facts: &mut Facts, unknown: &mut BTreeMap<String, String>) {
     facts.time = w32tm(&answer.w32tm);
 
     let wsl = run("wsl.exe", &["--status"]);
-    let wsl_available = wsl.as_ref().is_some_and(|o| o.ok);
+    let wsl_available = wsl.as_ref().is_some_and(|o| o.ok());
     facts.windows = Some(Windows {
         edition: answer.edition.clone(),
         build: answer.build.clone(),

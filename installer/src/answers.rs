@@ -572,6 +572,15 @@ fn absolute(s: &str) -> Result<String, &'static str> {
         .ok_or("an absolute Linux path, written plainly, without `:`, `$` or spaces")
 }
 
+/// Asks a question whose answer is yes unless it is no.
+pub fn yes(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    question: &str,
+) -> std::io::Result<bool> {
+    ask_until(input, output, question, "yes", yes_no)
+}
+
 fn yes_no(s: &str) -> Result<bool, &'static str> {
     match s {
         "yes" | "y" => Ok(true),
