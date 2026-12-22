@@ -587,7 +587,16 @@ fn caddyfile(m: &Manifest, a: &Answers, entry: &Container) -> Result<String, Str
         let upstream = format!("{}:{}", c.name, c.ports[&r.port]);
         s += &format!("\n{}.{} {{\n{import}", r.host, a.portal_domain);
         if let Some(home) = &r.home {
-            s += &format!("\tredir / {home}\n");
+            // For people alone: a service's pages may themselves have
+            // something to ask of it at `/`.
+            s += &format!(
+                "\t@home {{\n\
+                 \t\tmethod GET\n\
+                 \t\tpath /\n\
+                 \t\theader Accept *text/html*\n\
+                 \t}}\n\
+                 \tredir @home {home}\n"
+            );
         }
         match (&r.login, &auth) {
             (Login::ForwardAuth, None) => {
@@ -1026,6 +1035,19 @@ mod tests {
             c.matches(".zerg.internal {\n\timport certificates\n")
                 .count(),
             sites
+        );
+    }
+
+    #[test]
+    fn the_entry_leads_people_to_a_services_pages_and_lets_its_calls_through() {
+        let m = manifest();
+        let c = caddyfile(&m, &answers(), m.container("caddy").unwrap().1).unwrap();
+        let site = c.split("\nobjects.zerg.internal {").nth(1).unwrap();
+        let site = site.split("\n}\n").next().unwrap();
+        let only = "\t@home {\n\t\tmethod GET\n\t\tpath /\n\t\theader Accept *text/html*\n\t}\n";
+        assert!(
+            site.contains(&format!("{only}\tredir @home /rustfs/console/\n")),
+            "{site}"
         );
     }
 
