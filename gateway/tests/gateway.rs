@@ -948,6 +948,29 @@ fn what_programs_send_and_get_besides() {
 }
 
 #[test]
+fn a_long_request_goes_through_and_a_senseless_one_does_not() {
+    run(async {
+        let w = World::new().await;
+        let program = w.program(&w.key("mem_bo").await);
+        // A coding agent sends its whole conversation each time.
+        let long = "word ".repeat(800_000);
+        let answer = program.call(Way::Messages, "code", &long, false).await;
+        assert_eq!(answer.status, 200);
+
+        let body = Way::Messages.body("code", &"x".repeat(33 * 1024 * 1024), false);
+        let refused = program.request(Way::Messages, &body).send().await;
+        // It is told before it has sent everything, and may then find the
+        // connection closed.
+        if let Ok(refused) = refused {
+            assert_eq!(refused.status(), 413);
+        }
+        let audit = settled(&w, 2).await;
+        assert_eq!(audit[1]["reason"], "too_large");
+        assert_eq!(w.two.requests().len(), 1);
+    });
+}
+
+#[test]
 fn a_model_of_ones_own_is_one_more_supplier() {
     run(async {
         let mut w = World::new().await;

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -66,7 +66,11 @@ impl Supplier {
             key: key.to_string(),
             ..Seen::default()
         }));
-        let router = Router::new().fallback(answer).with_state(seen.clone());
+        let router = Router::new()
+            .fallback(answer)
+            // Real suppliers take tens of megabytes, not two.
+            .layer(DefaultBodyLimit::disable())
+            .with_state(seen.clone());
         Supplier {
             at: super::serve(router, at).await,
             seen,
