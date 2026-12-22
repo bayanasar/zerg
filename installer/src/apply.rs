@@ -533,7 +533,7 @@ fn parse_routes(table: &str) -> Vec<Block> {
 mod tests {
     use super::*;
     use crate::answers::{Answers, Provider};
-    use crate::fake::{answers, blueprint, Fake};
+    use crate::fake::{answers, blueprint, small, Fake};
     use crate::files::Scratch;
     use crate::install::Which;
     use crate::manifest::Manifest;
@@ -576,6 +576,19 @@ mod tests {
         log.iter()
             .position(|l| l.starts_with(line))
             .unwrap_or_else(|| panic!("no {line:?} in {log:#?}"))
+    }
+
+    #[test]
+    fn a_tier_with_no_login_starts_without_one() {
+        let dir = Dir::new("small");
+        let b = small();
+        let engine = Fake::new(&b);
+        let (done, state) = dir.run(&engine, &b);
+        assert_eq!(done, Ok(None));
+        assert_eq!(state.first_admin, None);
+        let log = engine.log();
+        let ups: Vec<_> = log.iter().filter(|l| l.starts_with("up")).collect();
+        assert_eq!(ups, ["up "], "one start, of everything: {log:#?}");
     }
 
     #[test]

@@ -133,7 +133,7 @@ impl Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{answers, blueprint};
+    use crate::fake::{answers, blueprint, small};
 
     /// As the first version of this installer keeps it in `history/`. It is
     /// on machines out there: what no longer reads it can neither change
@@ -215,8 +215,10 @@ mod tests {
 
     #[test]
     fn it_is_the_same_once_kept_and_read() {
-        let b = blueprint(&answers());
-        let text = serde_json::to_string(&b).unwrap();
-        assert_eq!(serde_json::from_str::<Blueprint>(&text).unwrap(), b);
+        for b in [blueprint(&answers()), small()] {
+            let text = serde_json::to_string(&b).unwrap();
+            assert_eq!(serde_json::from_str::<Blueprint>(&text).unwrap(), b);
+        }
+        assert!(small().lair.is_none());
     }
 }

@@ -41,6 +41,72 @@ pub fn blueprint(a: &Answers) -> Blueprint {
     Blueprint::new(&Manifest::base(), a, Subnet::DEFAULT).unwrap()
 }
 
+/// A tier with no login: an entry, a page behind it, and the backup.
+pub const SMALL: &str = r#"
+version: 1
+tier: small
+machine:
+  memory: { least: 1, good: 2 }
+  processors: { least: 1, good: 2 }
+  disk: { least: 5, good: 20 }
+helper: backup
+secrets:
+  - { name: backup-key, format: alnum, length: 32 }
+services:
+  - name: entry
+    component: caddy
+    containers:
+      - name: caddy
+        role: entry
+        image: registry.example/caddy
+        tag: "2"
+        licence: Apache-2.0
+        ports: { http: 80, https: 443 }
+        publish: [http, https]
+        mounts:
+          - { file: Caddyfile, at: /etc/caddy/Caddyfile }
+          - { file: index.html, at: /srv/index.html }
+        health: { test: [caddy, version] }
+        memory: 64m
+  - name: page
+    component: a page
+    containers:
+      - name: page
+        image: registry.example/page
+        tag: "1"
+        licence: Apache-2.0
+        ports: { http: 8080 }
+        route:
+          host: page
+          port: http
+          login: own
+          why: everyone may read it
+          page: { title: The page, about: What there is to read. }
+        health: { test: [page, up] }
+        memory: 64m
+  - name: backup
+    component: restic
+    containers:
+      - name: backup
+        role: backup
+        image: registry.example/restic
+        tag: "0"
+        licence: BSD-2-Clause
+        secret_env: { RESTIC_PASSWORD: backup-key }
+        mounts:
+          - { root: data, at: /data, read_only: true }
+          - { root: backup, at: /backup }
+          - { file: not-backed-up, at: /zerg/not-backed-up }
+        health: { test: [restic, version] }
+        memory: 64m
+"#;
+
+/// An install of it, by answers that say nothing of a login.
+pub fn small() -> Blueprint {
+    let m = Manifest::from_yaml(SMALL).unwrap();
+    Blueprint::new(&m, &Answers::default(), Subnet::DEFAULT).unwrap()
+}
+
 #[derive(Default)]
 pub struct World {
     /// Everything it was asked to do, in order; not what it was only asked.

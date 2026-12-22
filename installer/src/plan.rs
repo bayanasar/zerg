@@ -706,6 +706,33 @@ pub(crate) mod tests {
         assert_eq!(a, b);
     }
 
+    /// What the login needs, and what size of machine, is the manifest's
+    /// to say.
+    #[test]
+    fn a_tier_asks_only_for_what_it_has() {
+        let small = Manifest::from_yaml(crate::fake::SMALL).unwrap();
+        let mut f = linux();
+        f.memory.total_bytes = 2 * GIB / 16 * 15;
+        f.cpu.logical = 2;
+        f.os.domain = Some("corp.example".into());
+        let a = Answers::default();
+        let p = super::plan(&f, &a, &small).unwrap();
+        assert!(p.ready, "{:?}", p.findings);
+        assert_eq!(p.tier, "small");
+        let said = |p: &Plan, check: &str| p.findings.iter().any(|f| f.check == check);
+        for check in ["answers", "directory", "memory", "cpu"] {
+            assert!(!said(&p, check), "{check}: {:?}", p.findings);
+        }
+        let base = plan(&f, &a).unwrap();
+        for check in ["answers", "directory", "memory", "cpu"] {
+            assert!(said(&base, check), "{check}: {:?}", base.findings);
+        }
+        f.memory.total_bytes = GIB / 2;
+        let p = super::plan(&f, &a, &small).unwrap();
+        assert!(!p.ready);
+        assert!(p.summary().contains("0 GiB; the small tier needs 1 GiB"));
+    }
+
     #[test]
     fn a_data_directory_in_memory_blocks() {
         let mut f = linux();

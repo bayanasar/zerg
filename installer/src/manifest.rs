@@ -1792,6 +1792,48 @@ mod tests {
         }
     }
 
+    /// A tier may have no login, but then nothing in it may need one, and
+    /// what sets one up is never there alone.
+    #[test]
+    fn a_login_is_the_manifests_to_have() {
+        let small = || Manifest::from_yaml(crate::fake::SMALL).unwrap();
+        assert!(small().with_role(Role::Login).is_none());
+        let fails = |edit: &dyn Fn(&mut Container), expect: &str| {
+            let mut m = small();
+            edit(c(&mut m, "page"));
+            let err = m.validate().expect_err("it should not be valid");
+            assert!(err.contains(expect), "{expect:?} not in:\n{err}");
+        };
+        let oidc = base().container("bookstack").unwrap().1.oidc.clone();
+        fails(
+            &|page| {
+                page.oidc = oidc.clone();
+                let route = page.route.as_mut().unwrap();
+                (route.login, route.why) = (Login::Oidc, None);
+            },
+            "is a client of the login, but no container has that role",
+        );
+        for name in ["issuer", "login_internal"] {
+            let text = format!("{{{{{name}}}}}");
+            fails(
+                &|page| {
+                    page.env.insert("LOGIN".into(), text.clone());
+                },
+                "there is no login to name",
+            );
+        }
+        for role in [Role::Login, Role::LoginSetup] {
+            fails(&|page| page.role = Some(role), "one must");
+        }
+    }
+
+    #[test]
+    fn a_tier_says_what_machine_it_needs() {
+        assert_eq!(base().machine, Machine::default());
+        fails(|m| m.machine.disk.least = 0, "machine disk");
+        fails(|m| m.machine.memory.good = 1, "machine memory");
+    }
+
     #[test]
     fn placeholders_are_known() {
         fails(
