@@ -488,7 +488,10 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
     if !owned.is_empty() {
         let (_, helper) = m.container(&m.helper).expect("a validated helper");
         let inside = |p: &str| format!("/zerg-data{}", &p[a.data_dir.len()..]);
-        let mut script = String::from("set -e");
+        // What the services keep is no other user's of this machine to read.
+        // The containers do not need the way in: the engine mounts their
+        // directories as root.
+        let mut script = String::from("set -e\nchmod 700 /zerg-data");
         let dirs: BTreeSet<String> = owned.iter().map(|(p, _)| inside(p)).collect();
         script += &format!(
             "\nmkdir -p {}",
@@ -1403,6 +1406,13 @@ mod tests {
             config_hash(&files(&[("a", "bc")])),
             config_hash(&files(&[("ab", "c")]))
         );
+    }
+
+    #[test]
+    fn the_data_directory_is_closed_to_others() {
+        let s = services(&compose(&manifest(), &Answers::default()).unwrap());
+        let script = s[PREPARE]["command"][0].as_str().unwrap();
+        assert!(script.contains("chmod 700 /zerg-data"), "{script}");
     }
 
     #[test]
