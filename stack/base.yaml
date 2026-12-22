@@ -241,9 +241,17 @@ services:
         licence: BSD-3-Clause
         memory: 512m
         ports: { valkey: 6379 }
-        # Through the image's entrypoint, so it drops root as usual.
+        # Through the image's entrypoint, so it drops root as usual. The
+        # settings come on its input: a password among its arguments would
+        # be every user's of the machine to read.
         entrypoint: [sh, -c]
-        command: ["exec docker-entrypoint.sh valkey-server --requirepass \"$VALKEY_PASSWORD\" --appendonly yes --dir /data"]
+        command:
+          - |
+            exec docker-entrypoint.sh valkey-server - <<END
+            requirepass $VALKEY_PASSWORD
+            appendonly yes
+            dir /data
+            END
         secret_env:
           VALKEY_PASSWORD: valkey-password
         mounts:
