@@ -275,6 +275,14 @@ async fn pdfs_with_their_own_fonts() {
     assert!(text.contains("Kubernetes 叢集 v1.35"), "{text}");
 }
 
+/// Anyone may open it, and only changing it takes a password.
+#[tokio::test]
+async fn pdfs_locked_against_changes() {
+    let file = std::fs::read(script("locked.pdf")).unwrap();
+    let text = text(&read(Kind::Pdf, &file).await.unwrap());
+    assert!(text.contains("Hotels cost 800 a night at most."), "{text}");
+}
+
 #[tokio::test]
 async fn files_behind_a_password() {
     let file = std::fs::read(script("password.pdf")).unwrap();

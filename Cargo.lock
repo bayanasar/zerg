@@ -1914,6 +1914,7 @@ dependencies = [
  "jpeg-decoder",
  "libc",
  "log",
+ "md-5",
  "memchr",
  "nom",
  "office_oxide",

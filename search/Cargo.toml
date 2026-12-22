@@ -22,7 +22,9 @@ html5ever = "0.40"
 jiff = { version = "1", default-features = false, features = ["std"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 office_oxide = "0.1.17"
-pdf_oxide = { version = "0.3.78", default-features = false }
+# `legacy-crypto` for the many PDFs that open without a password and are only
+# locked against changes.
+pdf_oxide = { version = "0.3.78", default-features = false, features = ["legacy-crypto"] }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 rustix = { version = "1", features = ["process"] }
