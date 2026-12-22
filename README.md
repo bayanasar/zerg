@@ -26,6 +26,10 @@ account:
 What each runs, at which exact version, is in `stack/base.yaml`; its licence,
 and what passing it on asks of us, in `THIRD-PARTY.md`.
 
+`gateway/` holds Zerg's own model gateway, which can be run by itself
+(`gateway/README.md`) and is to take Higress's place. The base tier does not
+run it yet.
+
 ## What you need
 
 - A Linux machine, x86_64 or aarch64, with 4 processors, 16 GiB of memory
@@ -37,6 +41,8 @@ and what passing it on asks of us, in `THIRD-PARTY.md`.
   hand on the DNS of your network, to point it and all names under it at the
   machine.
 - `zerg` itself, from a release or from source.
+
+No release is out yet: until the first one, build `zerg` from source.
 
 **From a release.** A release is one signed file, a bundle. It holds `zerg`
 and every image, the login's too, so the machine needs no way to the
