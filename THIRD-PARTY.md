@@ -14,7 +14,7 @@ which the others speak to over the network.
 | entry | Caddy | `docker.io/library/caddy` | Apache-2.0 |
 | entry | step-ca | `docker.io/smallstep/step-ca` | Apache-2.0 |
 | entry | oauth2-proxy | `quay.io/oauth2-proxy/oauth2-proxy` (`-alpine` build) | MIT |
-| login | Lair | named by the answers; not public | Zerg's own, not open source |
+| login | Lair | not public: in a release, or named by the answers | Zerg's own, not open source |
 | database | PostgreSQL | `docker.io/library/postgres` | PostgreSQL |
 | cache | Valkey | `docker.io/valkey/valkey` | BSD-3-Clause |
 | objects | RustFS | `docker.io/rustfs/rustfs` | Apache-2.0 |

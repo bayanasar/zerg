@@ -33,8 +33,9 @@
 # Images are the upstream's own (see THIRD-PARTY.md for each licence and
 # what passing an image on asks of us), pinned to an exact tag. `digest`
 # is filled in when the images are mirrored for an offline install. The
-# login's image is not public; the answers name it (README.md, "The
-# login's image", says what it must hold).
+# login's image is not public, and is not named here: a release's own
+# manifest names it, and with a build from source the answers do
+# (README.md, "The login's image").
 
 version: 1
 tier: base
@@ -187,7 +188,7 @@ services:
     component: Lair
     note: >-
       Zerg's own login. It is not open source and its image is not public:
-      setup asks for the name of the one you were given.
+      a release brings it, and with a build from source setup asks for it.
     containers:
       - name: lair
         role: login

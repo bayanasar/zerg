@@ -36,16 +36,33 @@ and what passing it on asks of us, in `THIRD-PARTY.md`.
 - A name for the install, like `zerg.example.com` or `zerg.internal`, and a
   hand on the DNS of your network, to point it and all names under it at the
   machine.
-- The name of the login's image. Lair is Zerg's own and not open source, and
-  no public registry has its image: you are given its name, and the way to
-  sign in to where it is (`docker login`), with the edition.
-- `zerg` itself. With Rust (`rust-toolchain.toml` pins the version, and
-  `rustup` fetches it) and a C compiler:
+- `zerg` itself, from a release or from source.
 
-  ```
-  cargo build --release --locked
-  sudo install target/release/zerg /usr/local/bin/
-  ```
+**From a release.** A release is one signed file, a bundle. It holds `zerg`
+and every image, the login's too, so the machine needs no way to the
+Internet and you need no account anywhere. `zerg-bundle`, which comes with
+it, checks it and loads it into Docker and `/var/lib/zerg`:
+
+```
+zerg-bundle verify zerg-1.4.0-amd64.bundle
+zerg-bundle load zerg-1.4.0-amd64.bundle
+sudo ln -sf /var/lib/zerg/zerg-1.4.0/bin/zerg /usr/local/bin/zerg
+```
+
+Make a link, as here, and not a copy: `zerg` finds what belongs to its
+release beside itself.
+
+**From source**, with Rust (`rust-toolchain.toml` pins the version, and
+`rustup` fetches it) and a C compiler:
+
+```
+cargo build --release --locked
+sudo install target/release/zerg /usr/local/bin/
+```
+
+It fetches the images from their registries. One is on none: the login,
+Lair, is Zerg's own and not open source. `setup` asks for its image, and
+["The login's image"](#the-logins-image) says what that must hold.
 
 ## Installing
 
@@ -57,10 +74,10 @@ zerg setup
 ```
 
 It looks at the machine, asks its questions, and shows what it would do and
-what stands in the way. If you agree, it installs: it fetches the images,
-starts everything in order, sets up the login, looks at every page, and takes
-a first backup before it says that it is done. The first time takes some ten
-minutes.
+what stands in the way. If you agree, it installs: it fetches the images
+that are not there yet, starts everything in order, sets up the login, looks
+at every page, and takes a first backup before it says that it is done. The
+first time takes some ten minutes.
 
 What it asks:
 
@@ -71,7 +88,7 @@ What it asks:
   backups go;
 - which model provider the gateway uses, if any, and whether you want online
   Office editing;
-- the login's image;
+- the login's image, if `zerg` was built from source;
 - another port, if a program on the machine already uses 80 or 443;
 - a **recovery passphrase** for the backups. It is kept nowhere on the
   machine. Write it down, and keep it away from the machine: it is the only
@@ -128,8 +145,13 @@ wiki's settings too.
 
 Run `zerg setup` again: it offers what you answered before. Or edit
 `answers.yaml` and run `zerg apply`. A new version of `zerg` brings new
-versions of the services: run its `zerg apply`. It takes a backup before it
-starts other versions than those that ran.
+versions of the services: load the next release and point the link at its
+`zerg`, or build that from source again, and run `zerg apply`. It takes a
+backup before it starts other versions than those that ran.
+
+An image that `answers.yaml` names stays the one that runs, whatever a new
+version brings; `zerg` says so when the two differ. Whoever built from source
+first and goes on with a release takes `lair` out from under `images` there.
 
 If you do not like the result, or it does not come up,
 
@@ -186,8 +208,9 @@ with the passphrase, or with the install's own key.
 
 ## Restoring
 
-On a new machine, with Docker, `zerg`, the login's image and the backup
-directory, in a new directory:
+On a new machine, with Docker, the backup directory and `zerg`, of the same
+release or a later one, in a new directory (and, if it was built from source,
+with the login's image under the name it had):
 
 ```
 zerg restore --from /path/to/backups
@@ -255,7 +278,8 @@ script, `zerg apply --recovery-passphrase-file FILE` asks nothing.
   nowhere unless given `--egress host:port`.
 - `zerg plan --facts facts.json --answers answers.yaml` says what an install
   would change and what stands in its way. The same facts and answers always
-  give the same plan, byte for byte, so it can be reviewed elsewhere.
+  give the same plan with the same `zerg`, byte for byte, so it can be
+  reviewed elsewhere.
 - `zerg render --answers answers.yaml --out DIR` writes the files the
   services would run from, and runs nothing.
 
@@ -265,8 +289,9 @@ that Windows does not have.
 
 ## The login's image
 
-`stack/base.yaml` runs Lair from an image that `answers.yaml` names
-(`images: {lair: …}`), at an exact version. It must hold:
+A release has it, and its `stack.yaml` names it like every other. In the
+source it has no name: `setup` asks for one, and `answers.yaml` keeps it
+(`images: {lair: …}`), with an exact version. It must hold:
 
 - `lair` in its `PATH`: `lair serve`, `lair migrate`, `lair apply` and
   `lair setup-link`;

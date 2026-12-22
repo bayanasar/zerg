@@ -211,8 +211,9 @@ pub struct Restore {
     pub data_dir: Option<String>,
     pub backup_dir: Option<String>,
     pub project: Option<String>,
-    /// restic's image, if not the one the manifest names.
+    /// restic's image, if not the one the release names.
     pub image: Option<String>,
+    pub manifest: Manifest,
 }
 
 /// Runs in restic's image: finds the repository, with the passphrase that is
@@ -333,7 +334,7 @@ impl Restore {
         if !from.is_dir() {
             return Err(format!("{} is not a directory", from.display()));
         }
-        let manifest = Manifest::base();
+        let manifest = &self.manifest;
         let (_, restic) = manifest
             .with_role(Role::Backup)
             .expect("a validated manifest");
@@ -466,6 +467,7 @@ mod tests {
             backup_dir: None,
             project: None,
             image: None,
+            manifest: Manifest::base(),
         }
     }
 

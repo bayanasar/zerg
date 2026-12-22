@@ -29,6 +29,7 @@ mod network;
 mod plan;
 mod probe;
 mod process;
+mod release;
 mod render;
 mod secrets;
 mod start_page;
@@ -203,7 +204,7 @@ enum Cmd {
     },
     /// Write the files the services run from, to read them. Runs nothing.
     Render {
-        /// The stack manifest; the base tier's built-in one if not given.
+        /// The stack manifest; this release's if not given.
         #[arg(long)]
         manifest: Option<PathBuf>,
         #[arg(long)]
@@ -271,7 +272,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             let facts: Facts =
                 serde_json::from_str(&read(&facts)?).map_err(|e| format!("facts: {e}"))?;
             let answers = Answers::from_yaml(&read(&answers)?)?;
-            let plan = plan::plan(&facts, &answers)?;
+            let plan = plan::plan(&facts, &answers, &release::manifest()?)?;
             emit(out.as_deref(), &plan.to_yaml())?;
             eprint!("{}", plan.summary());
             Ok(if plan.ready { 0 } else { BLOCKED })
@@ -283,7 +284,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
         } => {
             let manifest = match manifest {
                 Some(p) => Manifest::from_yaml(&read(&p)?)?,
-                None => Manifest::base(),
+                None => release::manifest()?,
             };
             let answers = Answers::from_yaml(&read(&answers)?)?;
             let r = render::render_to(&out, &manifest, &answers, Subnet::DEFAULT)?;

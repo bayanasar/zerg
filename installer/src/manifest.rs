@@ -95,7 +95,8 @@ pub struct Container {
     #[serde(default)]
     pub role: Option<Role>,
     /// The repository, with its registry: `docker.io/library/caddy`. With
-    /// neither this nor `image_of`, only the answers can name the image.
+    /// neither this nor `image_of`, only the answers can name the image:
+    /// so it is with the login's, but for a release's manifest.
     #[serde(default)]
     pub image: Option<String>,
     /// An exact version tag; never `latest`.

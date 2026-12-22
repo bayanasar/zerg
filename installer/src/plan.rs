@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! The plan: what an install would change on a machine, made from
-//! preflight's facts and the answers alone. It is a pure function of the
-//! two, so the same inputs give the same bytes; it reads no clock, no
-//! environment and no file. Nothing in it is a secret.
+//! preflight's facts, the answers and the release's manifest alone. It is a
+//! pure function of the three, so the same inputs give the same bytes; it
+//! reads no clock, no environment and no file. Nothing in it is a secret.
 
 use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::answers::{Answers, Landing};
+use crate::answers::{tag, Answers, Landing};
 use crate::facts::{scrub, Containers, Facts, FACTS_VERSION};
 use crate::manifest::Manifest;
 
@@ -88,7 +88,7 @@ pub struct Service {
     pub data: Option<String>,
 }
 
-pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
+pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Plan, String> {
     if facts.version != FACTS_VERSION {
         return Err(format!(
             "facts: version {} is not {FACTS_VERSION}; run this installer's preflight again",
@@ -245,7 +245,6 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
     }
 
     // What only a person can answer.
-    let manifest = Manifest::base();
     if answers.organisation.is_none() || answers.first_admin.is_none() {
         add(
             Level::Blocker,
@@ -259,6 +258,25 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             "answers",
             format!("no image is named for {container}: `zerg setup` asks for it"),
         );
+    }
+    // A name given once, as to a `zerg` built from source, stays while the
+    // releases go on.
+    for (_, c) in manifest.wanted(answers) {
+        let Some(given) = answers.images.get(&c.name) else {
+            continue;
+        };
+        if let (Some(image), Some(version)) = (&c.image, &c.tag) {
+            if tag(given) != Some(version.as_str()) {
+                add(
+                    Level::Warning,
+                    "answers",
+                    format!(
+                        "{} runs {given}, as `images` in answers.yaml says, and this release has {image}:{version}: to run that one, take the line out",
+                        c.name
+                    ),
+                );
+            }
+        }
     }
 
     match facts.time.synchronized {
@@ -556,14 +574,20 @@ impl Plan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::answers::Provider;
     use crate::facts::*;
+    use crate::release;
 
-    fn linux() -> Facts {
+    fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
+        super::plan(facts, answers, &Manifest::base())
+    }
+
+    /// A machine an install can be planned for.
+    pub(crate) fn linux() -> Facts {
         let mut disks = BTreeMap::new();
         disks.insert(
             "/".to_string(),
@@ -743,6 +767,29 @@ mod tests {
         assert!(missing(|a| a.organisation = None).contains("`zerg setup` asks"));
         assert!(missing(|a| a.first_admin = None).contains("first administrator"));
         assert!(missing(|a| a.images.clear()).contains("no image is named for lair"));
+    }
+
+    #[test]
+    fn a_release_that_names_the_logins_image_asks_for_none() {
+        let manifest = release::tests::of_a_release("plan-release");
+        let mut a = answers();
+        let of = |a: &Answers| super::plan(&linux(), a, &manifest).unwrap();
+        a.images.clear();
+        assert!(of(&a).ready);
+        assert!(!plan(&linux(), &a).unwrap().ready);
+
+        // One named before stays, and is not left unsaid once it is older.
+        let mut concerns = |image: &str| {
+            a.images.insert("lair".into(), image.into());
+            of(&a).concerns()
+        };
+        assert_eq!(concerns("registry.acme.com:5000/lair:1.0"), "");
+        let said = concerns("registry.acme.com:5000/lair:0.9");
+        assert!(
+            said.contains("lair runs registry.acme.com:5000/lair:0.9")
+                && said.contains(&format!("this release has {}", release::tests::LAIR)),
+            "{said}"
+        );
     }
 
     #[test]

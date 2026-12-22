@@ -22,6 +22,7 @@ use crate::install::{self, Install, State, Which};
 use crate::manifest::Manifest;
 use crate::plan;
 use crate::probe;
+use crate::release;
 use crate::render::unix_only;
 use crate::secrets::Secrets;
 use crate::verify::{self, Check, Verify, Web};
@@ -181,27 +182,32 @@ fn look(answers: &Answers, engine: Option<&Docker>, egress: &[String]) -> Facts 
     facts
 }
 
+/// What the questions depend on, here and with this manifest.
+fn asking(facts: &Facts, manifest: &Manifest) -> Asking {
+    Asking {
+        windows: facts.os.family == "windows",
+        taken: facts.listening_tcp.clone(),
+        image_of: manifest
+            .images_missing(&Answers::default())
+            .next()
+            .map(str::to_string),
+    }
+}
+
 pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     let before = install::answers(dir)?;
     let known = before.is_some();
     let before = before.unwrap_or_default();
+    let manifest = release::manifest()?;
     let engine = |a: &Answers| Docker::new(dir, &a.project);
     // Nothing is tried on the network until the answers say what the
     // install needs to reach.
     let mut facts = look(&before, known.then(|| engine(&before)).as_ref(), &[]);
     eprint!("{}", crate::facts_summary(&facts));
-    let manifest = Manifest::base();
     let answers = answers::ask(
         &mut io::stdin().lock(),
         &mut io::stderr(),
-        &Asking {
-            windows: facts.os.family == "windows",
-            taken: facts.listening_tcp.clone(),
-            image_of: manifest
-                .images_missing(&Answers::default())
-                .next()
-                .map(str::to_string),
-        },
+        &asking(&facts, &manifest),
         before,
     )
     .map_err(|e| format!("setup: {e}"))?;
@@ -212,7 +218,7 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
             .egress
             .insert(endpoint.to_string(), probe::reachable(endpoint));
     }
-    let plan = plan::plan(&facts, &answers)?;
+    let plan = plan::plan(&facts, &answers, &manifest)?;
     files::make_dir(dir)?;
     for (name, text) in [
         (install::ANSWERS, answers.to_yaml()),
@@ -264,7 +270,9 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
         .map(str::to_string)
         .into_iter()
         .collect();
-    let plan = plan::plan(&look(&answers, Some(&engine), &egress), &answers)?;
+    let manifest = release::manifest()?;
+    let facts = look(&answers, Some(&engine), &egress);
+    let plan = plan::plan(&facts, &answers, &manifest)?;
     eprint!("{}", plan.concerns());
     if !plan.ready {
         say("Nothing was changed. Mend this, and run `zerg apply` again.");
@@ -286,7 +294,7 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
             n
         }
     };
-    let blueprint = Blueprint::new(&Manifest::base(), &answers, network)?;
+    let blueprint = Blueprint::new(&manifest, &answers, network)?;
     let had = install.applied(Which::Good)?;
     let done = outside.bring_up(&install, &blueprint, state, passphrase);
     if done.is_err() && had.is_some_and(|had| had != blueprint) {
@@ -757,6 +765,7 @@ pub fn restore(args: RestoreArgs, passphrase: &Passphrase) -> Result<u8, String>
         backup_dir: args.backup_dir,
         project: args.project,
         image: args.image,
+        manifest: release::manifest()?,
     };
     let passphrase = passphrase.known()?;
     if args.list {
@@ -780,6 +789,7 @@ mod tests {
     use crate::engine::Seen;
     use crate::fake::{answers, blueprint, page, Entry, Fake};
     use crate::files::Scratch;
+    use crate::network::Subnet;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -874,6 +884,19 @@ mod tests {
                 .images
                 .insert("lair".into(), format!("registry.example/lair:{tag}"));
         }
+    }
+
+    #[test]
+    fn only_a_build_from_source_asks_for_the_logins_image() {
+        let asks = |m: &Manifest| asking(&plan::tests::linux(), m).image_of;
+        assert_eq!(asks(&Manifest::base()).as_deref(), Some("lair"));
+        let manifest = release::tests::of_a_release("commands-release");
+        assert_eq!(asks(&manifest), None);
+        // And what is brought up then runs the release's own.
+        let mut a = answers();
+        a.images.clear();
+        let b = Blueprint::new(&manifest, &a, Subnet::DEFAULT).unwrap();
+        assert!(b.images.contains(release::tests::LAIR));
     }
 
     #[test]

@@ -360,18 +360,20 @@ fn valid_image(s: &str) -> bool {
         Some((n, d)) => (n, Some(d)),
         None => (s, None),
     };
-    let tag = name
-        .rsplit('/')
-        .next()
-        .and_then(|last| last.split_once(':'))
-        .map(|(_, t)| t);
     plain
         && !name.is_empty()
-        && match (tag, digest) {
+        && match (tag(s), digest) {
             (_, Some(d)) => d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64),
             (Some(t), None) => !t.is_empty() && t != "latest",
             (None, None) => false,
         }
+}
+
+/// The version in an image's name, if it has one.
+pub fn tag(image: &str) -> Option<&str> {
+    let name = image.split('@').next()?;
+    let last = name.rsplit('/').next()?;
+    last.split_once(':').map(|(_, tag)| tag)
 }
 
 fn valid_project(p: &str) -> bool {
@@ -494,7 +496,7 @@ pub fn ask(
         let image = ask_until(
             input,
             output,
-            "The login's image, as it was given to you (like registry.example.com/lair:1.0)",
+            "The login's image, with its exact version (like registry.example.com/lair:1.0)",
             d.images.get(container).map_or("", String::as_str),
             |s| valid_image(s).then(|| s.to_string()).ok_or(IMAGE),
         )?;
