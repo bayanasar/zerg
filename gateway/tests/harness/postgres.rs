@@ -247,6 +247,15 @@ impl Database {
         all
     }
 
+    /// Lets nobody write into a table, until what it gives is dropped:
+    /// whoever tries to has to wait.
+    pub async fn hold(&self, table: &str) -> Client {
+        let client = connect(&self.name).await.unwrap();
+        let sql = format!("begin; lock table {table} in exclusive mode");
+        client.batch_execute(&sql).await.unwrap();
+        client
+    }
+
     /// Lets nobody in, or everybody again.
     pub async fn open(&self, open: bool) {
         let administrator = connect("postgres").await.unwrap();

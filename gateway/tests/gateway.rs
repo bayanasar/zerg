@@ -12,7 +12,7 @@ mod stand_in;
 
 use std::collections::BTreeMap;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -858,6 +858,27 @@ fn calls_at_the_same_time_are_all_counted() {
 }
 
 #[test]
+fn a_call_is_counted_before_its_end_is_sent() {
+    run(async {
+        let w = World::new().await;
+        let program = w.program(&w.key("mem_bo").await);
+        // While it cannot be counted its end is held back, though not for
+        // longer than three seconds.
+        let held = w.database.hold("used").await;
+        for stream in [false, true] {
+            let since = Instant::now();
+            let answer = program.call(Way::Chat, "default", "Hello", stream).await;
+            assert_eq!(answer.said(Way::Chat), "You said: Hello");
+            assert!(since.elapsed() >= Duration::from_secs(3), "{stream}");
+        }
+        assert_eq!(w.used("dep_sales").await, 0);
+        drop(held);
+        settled(&w, 2).await;
+        assert_eq!(w.used("dep_sales").await, 2 * (INPUT + 1 + 3));
+    });
+}
+
+#[test]
 fn what_programs_send_and_get_besides() {
     run(async {
         let w = World::new().await;
@@ -1030,5 +1051,12 @@ fn without_its_database_no_call_goes_unrecorded() {
         assert_eq!(w.used("dep_sales").await, sum);
         let again = program.call(Way::Chat, "default", "Hello", false).await;
         assert_eq!(again.status, 200);
+
+        // One that hangs is not waited for either.
+        let _held = w.database.hold("calls").await;
+        let before = w.one.requests().len();
+        let refused = program.call(Way::Chat, "default", "Hello", false).await;
+        assert_eq!(refused.status, 503);
+        assert_eq!(w.one.requests().len(), before);
     });
 }

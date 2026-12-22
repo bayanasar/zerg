@@ -30,7 +30,7 @@ use crate::keys;
 use crate::log;
 use crate::protocol::{self, Ask, Operation, Reason, Refusal, Seen, Usage, Watch};
 use crate::sse::Splitter;
-use crate::store::{Begun, Caller, Content, Ended, Refused, Store};
+use crate::store::{soon, Begun, Caller, Content, Ended, Refused, Store};
 use crate::App;
 
 /// The longest request taken. Anthropic's own limit is the same.
@@ -195,7 +195,7 @@ pub async fn who(app: &App, op: Operation, headers: &HeaderMap) -> Result<Caller
         );
         return Err(turn_away(app, op, None, None, Refusal::new(Reason::NoKey, message)).await);
     };
-    let caller = match app.store.caller(&keys::hash(key)).await {
+    let caller = match soon(app.store.caller(&keys::hash(key))).await {
         Ok(caller) => caller,
         Err(e) => return Err(no_database(op, &e)),
     };
@@ -265,7 +265,7 @@ async fn turn_away(
         reason: refusal.reason.word(),
         status: refusal.status(),
     };
-    match app.store.refuse(&refused).await {
+    match soon(app.store.refuse(&refused)).await {
         Ok(call) => refusal.response(op, Some(call)),
         Err(e) => {
             log::error(e);
@@ -416,7 +416,7 @@ async fn let_in(
     let now = Timestamp::now();
     let (department, month) = (quotas.department(&caller.departments), quotas.month(now));
     if let Limit::Tokens(limit) = quotas.limit(department) {
-        let used = match app.store.used(department, month).await {
+        let used = match soon(app.store.used(department, month)).await {
             Ok(used) => used,
             Err(e) => return Err(no_database(op, &e)),
         };
@@ -449,7 +449,7 @@ async fn let_in(
         model: &alias.model,
         input,
     };
-    let id = match app.store.begin(&begun).await {
+    let id = match soon(app.store.begin(&begun)).await {
         Ok(id) => id,
         Err(e) => return Err(no_database(op, &e)),
     };
@@ -505,7 +505,7 @@ async fn record(app: &App, call: &Call, end: End) {
     };
     let since = Instant::now();
     let mut wait = Duration::from_millis(100);
-    while let Err(e) = app.store.finish(call.id, &ended).await {
+    while let Err(e) = soon(app.store.finish(call.id, &ended)).await {
         if since.elapsed() > Duration::from_secs(60) {
             log::error(format!(
                 "the end of call {} is not recorded: {e}; its {} tokens are not counted",
@@ -948,7 +948,9 @@ async fn stream(
             (end(result, Some(refusal.reason)), Some(last))
         }
     };
-    record_then(app, call, end, async {
+    // `events` goes with the last of them: that ends the answer, even when
+    // the recording takes longer.
+    record_then(app, call, end, async move {
         if let Some(last) = last {
             let _ = tokio::time::timeout(RECORDING, events.send(last)).await;
         }

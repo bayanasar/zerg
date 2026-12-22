@@ -8,6 +8,7 @@
 
 use std::error::Error as _;
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 
 use deadpool_postgres::{
@@ -34,6 +35,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Error(String);
 
+impl Error {
+    fn no_answer(within: Duration) -> Error {
+        Error(format!("no answer in {} s", within.as_secs()))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "the database: {}", self.0)
@@ -59,13 +66,22 @@ impl From<PoolError> for Error {
     fn from(e: PoolError) -> Error {
         match e {
             PoolError::Backend(e) => e.into(),
-            PoolError::Timeout(_) => Error(format!("no answer in {} s", PATIENCE.as_secs())),
+            PoolError::Timeout(_) => Error::no_answer(PATIENCE),
             e => Error(e.to_string()),
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// What the database says, if it says it soon. One that hangs, or that the
+/// network has lost, must not keep a program waiting.
+pub async fn soon<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {
+    let patience = PATIENCE * 2;
+    tokio::time::timeout(patience, asked)
+        .await
+        .unwrap_or_else(|_| Err(Error::no_answer(patience)))
+}
 
 pub struct Store {
     pool: Pool,
@@ -240,9 +256,13 @@ const CALLS: &str = "
 
 impl Store {
     pub fn new(mut to: tokio_postgres::Config) -> Result<Store> {
+        // A connection whose other end is gone without a word is given up
+        // within a minute or so; the system alone would take hours.
         to.application_name("zerg-gateway")
             .connect_timeout(PATIENCE)
-            .keepalives_idle(Duration::from_secs(30));
+            .keepalives_idle(Duration::from_secs(30))
+            .keepalives_interval(Duration::from_secs(10))
+            .tcp_user_timeout(Duration::from_secs(30));
         let manager = Manager::from_config(
             to,
             NoTls,
