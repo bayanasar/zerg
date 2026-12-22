@@ -4,3 +4,5 @@
 #![cfg(target_os = "linux")]
 
 pub mod fold;
+pub mod html;
+pub mod passage;
