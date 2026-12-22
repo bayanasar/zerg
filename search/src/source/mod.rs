@@ -10,6 +10,7 @@
 //! readers of what is not, and removes what is gone.
 
 pub mod bookstack;
+pub mod s3;
 
 use std::sync::Arc;
 

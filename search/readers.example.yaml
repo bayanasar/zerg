@@ -1,0 +1,24 @@
+# Who may read which files of a bucket, and so find them.
+#
+# Of the rules whose prefix a file's place in the bucket begins with, the one
+# with the longest prefix decides, alone: rules do not add up. A file that no
+# rule covers is found by nobody. End a folder with a slash: "hr" would also
+# cover "hr-public/".
+#
+# The file is read again at every look at the bucket. Keep it where only
+# administrators can write, never in the bucket itself.
+rules:
+  - prefix: handbook/
+    # Groups as the login names them in its tokens, letter by letter.
+    groups: [staff, contractors]
+
+  - prefix: hr/
+    groups: [hr]
+
+  # Everyone who is signed in, whatever their groups.
+  - prefix: hr/forms/
+    everyone: true
+
+  - prefix: board/
+    # People by their lasting id at the login (the claim `person_claim`).
+    people: ["8d0a5c1e", "c41f77b2"]
