@@ -1,0 +1,102 @@
+[
+  {
+    "id": "travel",
+    "title": "差旅报销办法",
+    "text": "# 第一章 适用范围\n本办法适用于全体正式员工与试用期员工因公出差发生的费用。外包人员的差旅由其所属单位承担，不在此列。\n\n# 第二章 出差申请\n出差须提前三个工作日在审批系统提交申请，写明事由、目的地、往返日期与预算。未经批准的出差，费用不予报销。\n\n# 第三章 费用标准\n## 3.1 住宿\n员工出差的住宿费，一线城市每晚上限为八百元，其他城市每晚上限为五百元。超过部分须经部门主管书面批准后方可报销，否则由本人承担。\n## 3.2 交通\n高铁限二等座，飞机限经济舱。市内交通凭票实报实销，单日不超过一百五十元。\n## 3.3 餐费\n出差期间每日餐费补贴一百元，由客户或会议方提供餐食的，当日不再发放补贴。\n\n# 第四章 报销流程\n出差结束后十个工作日内提交报销单，附发票原件与行程单。财务部在收到完整单据后五个工作日内付款。逾期超过三十天的报销申请不再受理。"
+  },
+  {
+    "id": "leave",
+    "title": "員工請假管理規定",
+    "text": "# 特別休假\n到職滿半年者，每年有三日特別休假；滿一年者七日；滿三年者十四日。當年度未休完的特別休假，可以遞延至次年三月底，逾期折算工資發給。\n\n# 病假\n普通傷病假一年內合計不得超過三十日，請假一日以內免附證明，連續二日以上須檢附醫療院所開立的診斷證明書。病假期間工資折半發給。\n\n# 事假與家庭照顧假\n事假全年不得超過十四日，不給工資。家庭成員預防接種、發生嚴重疾病或其他重大事故須親自照顧時，得請家庭照顧假，全年以七日為限，併入事假計算。\n\n# 請假程序\n請假應事先於人事系統填寫假單，由直屬主管核准。突發狀況無法事先請假者，應於當日上午十時前以電話或即時通訊告知主管，並於返回工作崗位後兩日內補辦手續。"
+  },
+  {
+    "id": "infosec",
+    "title": "信息安全管理制度",
+    "text": "# 密码\n所有系统的登录密码不得少于十二位，须包含大小写字母、数字与符号，每一百八十天更换一次，不得与前五次使用过的密码相同。连续输错五次，账号锁定三十分钟。\n\n# 权限\n系统权限按最小必要原则授予，由部门主管申请、信息部审核。员工转岗后，原岗位的权限须在两个工作日内收回；离职当天停用全部账号。\n\n# 移动存储\n禁止将标注为机密的文件拷贝到个人的移动硬盘、U盘或网盘。确有需要的，使用信息部登记发放的加密U盘，用毕归还。\n\n# 安全事件\n发现账号被盗、设备遗失或收到可疑邮件时，应立即断开网络，并在一小时内致电信息部值班电话报告，不得自行处理或隐瞒。"
+  },
+  {
+    "id": "vpn",
+    "title": "遠端連線 VPN 設定說明",
+    "text": "# 申請帳號\n遠端工作需要使用 VPN 連回公司內部網路。請先在服務台系統開立「VPN 帳號申請」工單，由直屬主管核准後，資訊部會在一個工作天內開通，並以簡訊寄送初始密碼。\n\n# 安裝 WireGuard\n從公司軟體中心下載 WireGuard 用戶端，匯入資訊部提供的設定檔（副檔名為 .conf）。設定檔綁定個人裝置，請勿轉寄給他人，也不要在兩台電腦上同時使用。\n\n# 常見問題\n連線後可以上網但打不開內部網站，通常是 DNS 沒有走 VPN：請確認設定檔中的 DNS 一行沒有被刪除，然後重新連線。出現 Handshake did not complete 時，多半是家用路由器擋住了 UDP 51820 連接埠，請改用手機熱點測試。\n\n# 離職與換機\n更換電腦時須重新申請設定檔，舊的設定檔會立即失效。"
+  },
+  {
+    "id": "k8s-upgrade",
+    "title": "Kubernetes 集群升级手册",
+    "text": "# 升级前检查\n确认当前版本与目标版本之间没有跨越两个次版本。先在预发环境演练一遍。检查所有 Deployment 都设置了 PodDisruptionBudget，否则 drain 节点时服务会中断。\n\n# 备份 etcd\n在任一控制平面节点执行 `etcdctl snapshot save`，把快照拷贝到对象存储，并用 `etcdctl snapshot status` 核对校验值。没有可用的 etcd 备份，不得开始升级。\n\n# 升级步骤\n先升级控制平面，再逐台升级工作节点：`kubectl drain` 腾空节点，升级 kubelet 与 kube-proxy，重启后 `kubectl uncordon`。每台节点恢复 Ready 之后等待十分钟再处理下一台。\n\n# 回滚\n控制平面升级失败时，用升级前的 etcd 快照恢复，并把静态 Pod 清单换回旧版本镜像。工作节点可以单独降级 kubelet。"
+  },
+  {
+    "id": "oncall",
+    "title": "On-call and incident response",
+    "text": "# Who is on call\nEach product team keeps one primary and one secondary engineer on call. Shifts change every Monday at 10:00. Swaps are agreed between the two engineers and entered in the rota before the shift starts.\n\n# Severity\nSeverity 1 means customers cannot use the product or data is at risk: acknowledge the page within five minutes and open an incident channel. Severity 2 means a feature is degraded with a workaround: acknowledge within thirty minutes. Everything else waits for working hours.\n\n# During an incident\nThe primary engineer leads until they hand over to an incident commander. Post an update every thirty minutes, even when nothing has changed. Roll back first and look for the cause afterwards.\n\n# Afterwards\nWrite a blameless post-mortem within five working days: the timeline, the root cause, what went well, and the follow-up actions with an owner and a due date. A weekend page of more than two hours earns half a day off in lieu."
+  },
+  {
+    "id": "purchasing",
+    "title": "采购与供应商管理规定",
+    "text": "# 采购方式\n单笔金额五千元以下的，由需求部门自行询价采购；五千元至十万元的，须取得三家以上供应商的书面报价比选；超过十万元的，一律公开招标，由采购委员会评审。\n\n# 供应商准入\n新供应商须提供营业执照、近一年的完税证明与银行开户许可，由采购部实地或视频考察后录入合格供应商名录。名录每年复审一次，连续两次交货延误的供应商暂停合作六个月。\n\n# 合同与付款\n合同须经法务审核后盖章。预付款不得超过合同总额的百分之三十，尾款在验收合格后三十日内支付。\n\n# 廉洁要求\n采购人员不得收受供应商的礼金、礼品或宴请。价值两百元以上的礼品应当拒绝；无法拒绝的，三日内上交行政部登记。"
+  },
+  {
+    "id": "overtime",
+    "title": "加班與補休辦法",
+    "text": "# 加班申請\n加班應事先經直屬主管同意，並於當日下班前在人事系統登記起訖時間與工作內容。未登記的加班不予認定。\n\n# 加班費計算\n平日加班前兩小時，按平日每小時工資額加給三分之一；再延長的兩小時加給三分之二。休息日出勤前兩小時加給一又三分之一，之後加給一又三分之二。\n\n# 補休\n員工可以選擇以補休代替加班費，補休時數按加班時數一比一計算，須在六個月內休完；期限屆滿仍未休完的時數，按加班當時的標準折發工資。\n\n# 每月上限\n延長工作時間連同正常工作時間，一日不得超過十二小時；每月延長工作時間不得超過四十六小時。"
+  },
+  {
+    "id": "onboarding",
+    "title": "新员工入职指南",
+    "text": "# 第一天\n上午九点到前台报到，人力资源部办理劳动合同签订与社会保险登记，请携带身份证、学历证书、银行卡与一寸照片两张。随后领取笔记本电脑、门禁卡和工牌。\n\n# 第一周\n完成信息安全、反贿赂与消防三门必修的在线课程，考试八十分以上为合格。直属主管会指定一位导师，每周至少面谈一次。\n\n# 试用期\n试用期为三个月，期满前两周由主管发起转正评估。评估不通过的，可以延长一次，最长不超过六个月。\n\n# 常用系统\n邮箱、日历、即时通讯与知识库使用同一个账号登录，初始密码在入职当天由信息部短信发送，首次登录后必须修改。打印机按楼层命名，驱动程序在内网软件中心下载。"
+  },
+  {
+    "id": "expense-card",
+    "title": "Corporate card policy",
+    "text": "# Who gets a card\nCorporate cards are issued to employees who travel at least once a month or buy on behalf of a team. Requests go to finance with the approval of the head of department.\n\n# What it may be used for\nTravel, client meals, software subscriptions under 200 dollars a month and conference fees. Never cash withdrawals, personal purchases or gift cards. A personal charge made by mistake is repaid within seven days.\n\n# Receipts\nUpload a photo of the receipt within 72 hours of the charge. Two missing receipts in one quarter suspend the card until they are found.\n\n# Lost or stolen cards\nCall the bank at once, then tell finance the same day. The employee is not liable for charges made after the loss was reported."
+  },
+  {
+    "id": "gdpr",
+    "title": "Handling personal data",
+    "text": "# What counts as personal data\nAnything that identifies a living person, directly or together with other information: names, email addresses, device identifiers, photographs and location.\n\n# Requests from people\nA person may ask what we hold about them and ask us to correct or erase it. Forward the request to the privacy officer on the day it arrives; the answer is due within one month.\n\n# Keeping and deleting\nCustomer records are kept for six years after the contract ends, then deleted. Applications from candidates we did not hire are deleted after twelve months unless they agreed to be kept in the talent pool.\n\n# Breaches\nReport a suspected breach to the privacy officer within two hours. The supervisory authority must be told within 72 hours of our learning of it, so do not wait until everything is known."
+  },
+  {
+    "id": "meeting-rooms",
+    "title": "會議室與訪客管理",
+    "text": "# 預約會議室\n會議室透過行事曆預約，最長可提前十四天。預約後十五分鐘無人報到，系統會自動釋出。二十人以上的大會議室須經行政部確認。\n\n# 視訊設備\n每間會議室配有投影螢幕與視訊鏡頭，用筆電的 USB-C 接線即可投放畫面。設備故障請撥分機 6100，勿自行拆接線路。\n\n# 訪客\n訪客須由受訪同仁於前一日在訪客系統登記姓名與公司名稱，到訪時於一樓櫃檯換取訪客證，全程由同仁陪同，不得單獨進入機房與研發區。\n\n# 停車\n地下二樓 B 區保留十個訪客車位，請於登記時填寫車牌號碼。"
+  },
+  {
+    "id": "performance",
+    "title": "绩效考核与奖金方案",
+    "text": "# 考核周期\n绩效考核每半年一次，分别在一月和七月进行。员工先填写自评，再由直属主管评分，最后由部门负责人校准。\n\n# 等级\n考核结果分为 S、A、B、C、D 五级。S 级不超过部门人数的百分之十，连续两次 D 级的进入为期两个月的改进计划。\n\n# 年终奖\n年终奖以十二月的基本工资为基数，乘以绩效系数与在职月数比例。S 级系数为二点五，A 级为一点八，B 级为一，C 级为零点五，D 级不发放。年终奖在春节前两周发放，发放日之前离职的员工不享有。\n\n# 申诉\n对考核结果有异议的，可在结果公布后五个工作日内向人力资源部书面申诉，人力资源部在十个工作日内答复。"
+  },
+  {
+    "id": "release",
+    "title": "軟體發布流程",
+    "text": "# 版本節奏\n每兩週的週四發布一次正式版本，緊急修正不受此限。節假日前兩天凍結發布，任何人不得繞過。\n\n# 合併條件\n每個合併請求至少需要一位同事審查，並且所有自動化測試通過。資料庫結構的變更須由資料組另外審查，且必須能向後相容，舊版程式在升級期間仍要能運作。\n\n# 灰度發布\n新版本先對百分之五的用戶開放，觀察一小時，錯誤率沒有上升再擴大到百分之五十，隔日全量。監控面板上的錯誤率超過百分之一時立即回滾。\n\n# 發布紀錄\n發布負責人於當日更新 release notes，並在產品頻道公告新功能與已知問題。"
+  },
+  {
+    "id": "backup",
+    "title": "数据备份与恢复规范",
+    "text": "# 备份频率\n生产数据库每天凌晨两点做一次全量备份，每十五分钟归档一次增量日志。文件服务器每周日做全量备份，其余日期做增量备份。\n\n# 保存期限\n每日备份保留三十天，每月第一天的备份保留十二个月，每年第一天的备份保留七年。\n\n# 异地存放\n备份同时写入同城机房与异地对象存储，使用 AES-256 加密，密钥由信息部两人分别保管。\n\n# 恢复演练\n每季度从备份中随机抽取一个数据库做恢复演练，记录恢复点目标与恢复时间目标。目标是数据丢失不超过十五分钟，服务在四小时内恢复。"
+  },
+  {
+    "id": "contract-law",
+    "title": "合同审核要点",
+    "text": "# 主体资格\n核对对方的营业执照、法定代表人与授权委托书。对方由代理人签字的，必须附加盖公章的授权委托书原件。\n\n# 违约责任\n违约金不宜超过实际损失的百分之三十，过高的条款可能被法院调减。迟延付款的违约金按日万分之五计算。\n\n# 争议解决\n优先约定由我方所在地人民法院管辖。涉外合同约定仲裁的，仲裁机构优先选择香港国际仲裁中心，适用香港法律，仲裁语言为英文。\n\n# 知识产权\n委托开发的软件，著作权归我方所有，对方在验收前交付全部源代码。使用开源组件的，应当列出清单与许可证，不得含有 GPL 类许可的代码。\n\n# 签署\n合同一式四份，双方各执两份。电子签名与纸质签署具有同等效力。"
+  },
+  {
+    "id": "office-move",
+    "title": "辦公室搬遷通知",
+    "text": "# 時間\n公司將於三月二十日至二十二日搬遷至新辦公室，三月二十三日星期一起在新址上班。搬遷期間全體同仁居家辦公。\n\n# 打包\n請於三月十九日下午五點前將個人物品裝箱，並在紙箱兩側貼上寫有姓名與新座位編號的標籤。貴重物品與個人電腦請自行攜帶。植物與易碎品不負責搬運。\n\n# 新址交通\n新辦公室位於捷運科技園區站二號出口，步行五分鐘。地下停車場月租三千六百元，須於三月十日前向總務登記，額滿為止。\n\n# 舊辦公室\n三月二十五日起舊辦公室的門禁卡全部失效。"
+  },
+  {
+    "id": "refund",
+    "title": "客户退款与投诉处理",
+    "text": "# 退款条件\n客户在付款后七天内提出退款且未使用服务的，全额退还。超过七天的，按剩余服务天数折算，扣除百分之五的手续费。\n\n# 审批权限\n一千元以下由客服组长批准，一千元至一万元由客服经理批准，超过一万元须报运营总监。\n\n# 到账时间\n批准后原路退回，信用卡三到五个工作日到账，对公转账一到两个工作日到账。\n\n# 投诉\n客服在两小时内首次回应投诉，二十四小时内给出处理方案。涉及人身安全或媒体关注的投诉，立即升级至公关部，客服不得自行对外答复。"
+  },
+  {
+    "id": "training",
+    "title": "教育訓練補助要點",
+    "text": "# 補助對象\n到職滿六個月的正式員工，參加與職務相關的外部課程、研討會或證照考試，得申請補助。\n\n# 補助金額\n每人每年度以兩萬元為上限。證照考試通過者全額補助報名費，未通過者補助一半，同一張證照以補助一次為限。\n\n# 服務年限\n單次補助金額超過一萬元者，須簽訂服務承諾書，自結訓日起任職滿一年；提前離職者按剩餘月數比例返還。\n\n# 申請\n開課前十四天填寫申請表並附課程大綱，經主管與人力資源部核准。結訓後三十天內檢附收據與心得報告請款。"
+  },
+  {
+    "id": "monitoring",
+    "title": "监控告警配置说明 (Prometheus + Grafana)",
+    "text": "# 接入监控\n每个服务须在 `/metrics` 暴露 Prometheus 指标，并在仓库的 `deploy/monitoring.yaml` 中登记抓取目标，抓取间隔默认三十秒。\n\n# 必备告警\n至少配置四条告警：错误率超过百分之一持续五分钟、P99 延迟超过两秒持续十分钟、磁盘剩余空间低于百分之十五、证书在十四天内到期。\n\n# 告警路由\n告警先发到团队的 Slack 频道，五分钟内无人认领时电话通知值班工程师。夜间只有 critical 级别才会打电话。\n\n# 看板\nGrafana 看板以代码形式保存在仓库中，禁止在网页上直接修改生产看板，改动会在下次部署时被覆盖。"
+  }
+]
