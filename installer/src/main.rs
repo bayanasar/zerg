@@ -9,6 +9,7 @@
 
 mod answers;
 mod facts;
+mod files;
 mod manifest;
 mod plan;
 mod probe;
@@ -129,12 +130,13 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             let answers = Answers::from_yaml(&read(&answers)?)?;
             let r = render::render_to(&out, &manifest, &answers)?;
             eprintln!(
-                "Rendered {} services ({} containers) into {}: {} files; {} secrets made, {} kept.\n\
+                "Rendered {} services ({} containers) into {}: {} files, {} changed; {} secrets made, {} kept.\n\
                  Start them with: docker compose --project-directory {} up -d",
                 r.services.len(),
                 r.containers,
                 out.display(),
                 r.files,
+                r.files_changed,
                 r.secrets_made,
                 r.secrets_kept,
                 out.display()

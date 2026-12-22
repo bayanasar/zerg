@@ -20,13 +20,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
 
 use crate::answers::Answers;
+use crate::files::{self, make_private_dir, walk, Mode};
 use crate::manifest::{
     expand, Container, Kind, Login, Manifest, Mount, Role, Root, Secret, SecretFormat, Service,
 };
@@ -55,6 +55,9 @@ pub struct Report {
     pub services: Vec<String>,
     pub containers: usize,
     pub files: usize,
+    /// How many of the files this render wrote or removed; the rest were
+    /// already as they should be.
+    pub files_changed: usize,
     pub secrets_made: usize,
     pub secrets_kept: usize,
 }
@@ -75,7 +78,7 @@ pub fn render_to(out: &Path, manifest: &Manifest, answers: &Answers) -> Result<R
     let needed = needed_secrets(manifest, answers);
     let (values, made) = ensure_secrets(&out.join("secrets"), &needed)?;
     let files = files(manifest, answers, &values)?;
-    write_files(out, &files)?;
+    let files_changed = write_files(out, &files)?;
     Ok(Report {
         services: manifest
             .services
@@ -85,6 +88,7 @@ pub fn render_to(out: &Path, manifest: &Manifest, answers: &Answers) -> Result<R
             .collect(),
         containers: manifest.wanted(answers).count(),
         files: files.len(),
+        files_changed,
         secrets_made: made,
         secrets_kept: needed.len() - made,
     })
@@ -689,7 +693,7 @@ fn ensure_secrets(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let v = generate(s)?;
-                write_new_private(&path, &v)?;
+                files::write(&path, &v, Mode::Private)?;
                 made += 1;
                 v
             }
@@ -751,33 +755,11 @@ fn base64(bytes: &[u8]) -> String {
 
 // ------------------------------------------------------------- files
 
-fn make_private_dir(dir: &Path) -> Result<(), String> {
-    let mut b = fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir).map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-fn private_options() -> fs::OpenOptions {
-    let mut o = fs::OpenOptions::new();
-    o.write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o
-}
-
-fn write_new_private(path: &Path, text: &str) -> Result<(), String> {
-    private_options()
-        .create_new(true)
-        .open(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
 /// Writes the files, and removes files an earlier render left in `config/`
 /// and `env/` that this one does not make (a service the answers dropped).
-fn write_files(out: &Path, files: &BTreeMap<String, File>) -> Result<(), String> {
+/// Returns how many were written or removed: none when nothing changed.
+fn write_files(out: &Path, files: &BTreeMap<String, File>) -> Result<usize, String> {
+    let mut changed = 0;
     for (rel, f) in files {
         let path = out.join(rel);
         if let Some(parent) = path.parent() {
@@ -787,24 +769,12 @@ fn write_files(out: &Path, files: &BTreeMap<String, File>) -> Result<(), String>
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
         }
-        let err = |e: std::io::Error| format!("{}: {e}", path.display());
-        if f.secret {
-            let mut file = private_options()
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .map_err(err)?;
-            // A file made before with wider permissions is narrowed too.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(err)?;
-            }
-            file.write_all(f.text.as_bytes()).map_err(err)?;
+        let mode = if f.secret {
+            Mode::Private
         } else {
-            fs::write(&path, &f.text).map_err(err)?;
-        }
+            Mode::Public
+        };
+        changed += usize::from(files::write(&path, &f.text, mode)?);
     }
     for top in ["config", "env"] {
         for path in walk(&out.join(top)) {
@@ -815,6 +785,7 @@ fn write_files(out: &Path, files: &BTreeMap<String, File>) -> Result<(), String>
                 .replace('\\', "/");
             if !files.contains_key(&rel) {
                 fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                changed += 1;
                 if let Some(parent) = path.parent() {
                     // Removed only if now empty.
                     let _ = fs::remove_dir(parent);
@@ -822,31 +793,14 @@ fn write_files(out: &Path, files: &BTreeMap<String, File>) -> Result<(), String>
             }
         }
     }
-    Ok(())
-}
-
-/// The files under `dir`, at any depth.
-fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return found;
-    };
-    for e in entries.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => found.extend(walk(&p)),
-            Ok(_) => found.push(p),
-            Err(_) => {}
-        }
-    }
-    found.sort();
-    found
+    Ok(changed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::answers::Provider;
+    use crate::files::Scratch;
 
     fn manifest() -> Manifest {
         Manifest::base()
@@ -864,11 +818,8 @@ mod tests {
         }
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("zerg-render-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new(&format!("render-{name}"))
     }
 
     #[cfg(unix)]
@@ -900,7 +851,6 @@ mod tests {
         let out = dir.join("out");
         render_to(&out, &manifest(), &answers()).unwrap();
         assert!(!Path::new("/srv/zerg-test").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -920,8 +870,8 @@ mod tests {
         let first = read_tree(&out);
         let report = render_to(&out, &manifest(), &a).unwrap();
         assert_eq!(report.secrets_made, 0);
+        assert_eq!(report.files_changed, 0);
         assert_eq!(read_tree(&out), first);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1191,7 +1141,6 @@ mod tests {
         assert!(!out.join("env/onlyoffice.env").exists());
         // The secret itself is kept, for when the service comes back.
         assert!(out.join("secrets/office-jwt-secret").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1211,7 +1160,6 @@ mod tests {
             fs::read_to_string(out.join("secrets/postgres-password")).unwrap(),
             pw
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1229,7 +1177,6 @@ mod tests {
         {
             assert_eq!(mode(p), 0o600, "{}", p.display());
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1255,7 +1202,6 @@ mod tests {
         let env = fs::read_to_string(out.join("env/keycloak.env")).unwrap();
         let wiki = fs::read_to_string(out.join("secrets/wiki-oidc-secret")).unwrap();
         assert!(env.contains(&format!("ZERG_CLIENT_WIKI_SECRET={wiki}\n")));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
