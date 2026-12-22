@@ -24,6 +24,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::answers::Answers;
 use crate::files::{self, make_private_dir, walk, Mode};
@@ -39,6 +40,10 @@ const INTERNAL: &str = "zerg";
 const EDGE: &str = "edge";
 /// The job the renderer adds to make data directories and set their owners.
 const PREPARE: &str = "prepare";
+/// The label that holds the hash of a container's configuration files.
+/// Compose starts a container anew when its own settings change, not when a
+/// file mounted into it does: with this, it sees that too.
+const CONFIG_LABEL: &str = "zerg.config";
 const HEADER: &str = "Written by zerg render; a new render replaces it.";
 
 /// A file to write, relative to the output directory.
@@ -100,25 +105,14 @@ pub fn files(
     a: &Answers,
     secrets: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, File>, String> {
-    let ctx = m.context(a);
     let mut files = BTreeMap::new();
     let mut put = |path: String, text: String, secret: bool| {
         files.insert(path, File { text, secret });
     };
     put("compose.yaml".into(), compose(m, a)?, false);
     for (_, c) in m.wanted(a) {
-        for (name, text) in &c.files {
-            put(config_path(c, name), expand(text, &ctx)?, false);
-        }
-        match c.role {
-            Some(Role::Entry) => put(config_path(c, "Caddyfile"), caddyfile(m, a, c)?, false),
-            Some(Role::Login) => put(config_path(c, "realm.json"), realm(m, a), false),
-            Some(Role::Database) => put(
-                config_path(c, "init-databases.sh"),
-                init_databases(m, a),
-                false,
-            ),
-            Some(Role::ForwardAuth) | None => {}
+        for (name, text) in config_files(m, a, c)? {
+            put(config_path(c, &name), text, false);
         }
         let env = secret_env(m, a, c, secrets)?;
         if !env.is_empty() {
@@ -238,6 +232,8 @@ struct ComposeService {
     depends_on: BTreeMap<String, Dependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     healthcheck: Option<Healthcheck>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<&'static str, String>,
     logging: Logging,
     mem_limit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,6 +298,43 @@ fn data_path(a: &Answers, s: &Service, mount: &Mount) -> Option<String> {
         a.data_dir,
         mount.data.as_deref()?
     ))
+}
+
+/// The configuration files of a container, by name: the manifest's with
+/// their placeholders filled, and the one its role has the renderer write.
+fn config_files(
+    m: &Manifest,
+    a: &Answers,
+    c: &Container,
+) -> Result<BTreeMap<String, String>, String> {
+    let ctx = m.context(a);
+    let mut files = BTreeMap::new();
+    for (name, text) in &c.files {
+        files.insert(name.clone(), expand(text, &ctx)?);
+    }
+    let generated = match c.role {
+        Some(Role::Entry) => Some(caddyfile(m, a, c)?),
+        Some(Role::Login) => Some(realm(m, a)),
+        Some(Role::Database) => Some(init_databases(m, a)),
+        Some(Role::ForwardAuth) | None => None,
+    };
+    if let (Some(name), Some(text)) = (c.role.and_then(Role::generated_file), generated) {
+        files.insert(name.into(), text);
+    }
+    Ok(files)
+}
+
+/// The hash of a container's configuration files, names and texts.
+fn config_hash(files: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    for (name, text) in files {
+        // The lengths keep one file's end from passing as another's start.
+        for part in [name, text] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `compose.yaml`, from the manifest and the answers alone.
@@ -405,6 +438,11 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
             .map(|(k, v)| Ok((k.clone(), literal(&expand(v, &ctx)?))))
             .collect::<Result<_, String>>()?;
         let has_secrets = !secret_vars(m, a, c).is_empty();
+        let config = config_files(m, a, c)?;
+        let labels = (!config.is_empty())
+            .then(|| (CONFIG_LABEL, config_hash(&config)))
+            .into_iter()
+            .collect();
 
         services.insert(
             c.name.clone(),
@@ -434,6 +472,7 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
                     start_period: h.start_period.clone(),
                     start_interval: "2s",
                 }),
+                labels,
                 logging: Logging::kept(),
                 mem_limit: c.memory.clone(),
                 stop_signal: c.stop.as_ref().and_then(|s| s.signal.clone()),
@@ -473,6 +512,7 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
                 networks: BTreeMap::new(),
                 depends_on: BTreeMap::new(),
                 healthcheck: None,
+                labels: BTreeMap::new(),
                 logging: Logging::kept(),
                 mem_limit: "128m".into(),
                 stop_signal: None,
@@ -1327,6 +1367,42 @@ mod tests {
             assert_eq!(s[db]["stop_grace_period"], "2m", "{db}");
         }
         assert!(s["caddy"].get("stop_grace_period").is_none());
+    }
+
+    #[test]
+    fn a_changed_configuration_file_starts_its_container_anew() {
+        let label = |m: &Manifest, c: &str| {
+            services(&compose(m, &Answers::default()).unwrap())[c]["labels"][CONFIG_LABEL]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let m = manifest();
+        let mut edited = manifest();
+        for c in edited.services.iter_mut().flat_map(|s| &mut s.containers) {
+            for text in c.files.values_mut() {
+                text.push_str("\n# changed\n");
+            }
+        }
+        assert_ne!(label(&m, "grafana"), label(&edited, "grafana"));
+        // Only its own: the entry's file did not change.
+        assert_eq!(label(&m, "caddy"), label(&edited, "caddy"));
+        // One with no file of its own has no label.
+        let s = services(&compose(&m, &Answers::default()).unwrap());
+        assert!(s["valkey"].get("labels").is_none());
+    }
+
+    #[test]
+    fn two_files_are_not_mistaken_for_others() {
+        let files = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, t)| (k.to_string(), t.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_ne!(
+            config_hash(&files(&[("a", "bc")])),
+            config_hash(&files(&[("ab", "c")]))
+        );
     }
 
     #[test]
