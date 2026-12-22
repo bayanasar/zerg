@@ -12,6 +12,8 @@ use crate::answers::Answers;
 use crate::backup;
 use crate::blueprint::Blueprint;
 use crate::engine::Engine;
+use crate::files::others_may;
+use crate::install::open_to_others;
 use crate::secrets::{client_id, client_secret, Secrets};
 
 /// What the entry answered.
@@ -409,45 +411,6 @@ fn own_address() -> Option<IpAddr> {
     // An address kept for examples, by RFC 5737.
     s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     Some(s.local_addr().ok()?.ip())
-}
-
-/// What the installer keeps for itself alone, and others may read or write.
-#[cfg(unix)]
-fn open_to_others(dir: &Path) -> Vec<PathBuf> {
-    let mut open: Vec<PathBuf> = ["answers.yaml", "state.json"]
-        .map(|f| dir.join(f))
-        .into_iter()
-        .filter(|p| others_may(p))
-        .collect();
-    for private in ["secrets", "env", "history"].map(|d| dir.join(d)) {
-        // Closed, no one gets to what is in it; its files are closed too,
-        // for the day it is copied elsewhere.
-        open.extend(
-            crate::files::walk(&private)
-                .into_iter()
-                .filter(|p| others_may(p)),
-        );
-        if others_may(&private) {
-            open.push(private);
-        }
-    }
-    open
-}
-
-#[cfg(unix)]
-fn others_may(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
-}
-
-#[cfg(not(unix))]
-fn open_to_others(_: &Path) -> Vec<PathBuf> {
-    Vec::new()
-}
-
-#[cfg(not(unix))]
-fn others_may(_: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

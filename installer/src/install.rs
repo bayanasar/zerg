@@ -151,6 +151,15 @@ impl Install {
         files::write(&self.dir.join(ANSWERS), &a.to_yaml(), Mode::Private).map(|_| ())
     }
 
+    /// Closes what is the installer's alone, and was left open: an answers
+    /// file written by hand, or a secret put back with an editor, is as
+    /// open as that person's files are.
+    pub fn close(&self) -> Result<(), String> {
+        open_to_others(&self.dir)
+            .iter()
+            .try_for_each(|p| files::close(p))
+    }
+
     pub fn state(&self) -> Result<State, String> {
         let state: State = match read_json(&self.dir.join(STATE))? {
             Some(s) => s,
@@ -220,6 +229,20 @@ pub fn to_move(install: &Path, from: &str, to: &str) -> String {
         "the data is in {from}, and the answers now say {to}. To move it: stop the services with `docker compose down` in {}, move all of the directory there (as root, keeping owners), and run `zerg apply` again",
         install.display()
     )
+}
+
+/// What the installer keeps in `dir` for itself alone, and others may read
+/// or write.
+pub fn open_to_others(dir: &Path) -> Vec<PathBuf> {
+    let mut mine = vec![dir.join(ANSWERS), dir.join(STATE)];
+    for private in ["secrets", "env", "history"].map(|d| dir.join(d)) {
+        // Closed, no one gets to what is in it; its files are closed too,
+        // for the day it is copied elsewhere.
+        mine.extend(files::walk(&private));
+        mine.push(private);
+    }
+    mine.retain(|p| files::others_may(p));
+    mine
 }
 
 /// The answers in `dir`, if there are any.

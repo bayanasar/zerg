@@ -356,6 +356,7 @@ impl Outside {
         let say = &self.say;
         let needed: Vec<_> = blueprint.secrets.iter().collect();
         let (secrets, _) = Secrets::open(&install.dir().join("secrets"), &needed)?;
+        install.close()?;
         let again = install.applied(Which::Good)?.as_ref() == Some(blueprint);
         let mut apply = Apply {
             install,
@@ -836,8 +837,13 @@ mod tests {
 
         /// `zerg apply`, from where the machine was looked at.
         fn apply(&self, passphrase: Option<&str>) -> Result<(), String> {
+            self.install().keep_answers(&self.answers).unwrap();
+            self.bring_up(passphrase)
+        }
+
+        /// The same with the answers file as it is.
+        fn bring_up(&self, passphrase: Option<&str>) -> Result<(), String> {
             let install = self.install();
-            install.keep_answers(&self.answers).unwrap();
             let outside = self.outside();
             outside.only_one(&install, &self.answers)?;
             outside.bring_up(
@@ -988,6 +994,26 @@ mod tests {
         let there = m.engine.world().login.clients["metrics"].secret.clone();
         let env = fs::read_to_string(m.dir.join("env/grafana.env")).unwrap();
         assert!(env.contains(&there));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn what_was_left_open_to_others_is_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Machine::new("closed");
+        m.apply(Some(PHRASE)).unwrap();
+        // As an editor, or a person with a copy, leaves them.
+        for (name, mode) in [
+            ("answers.yaml", 0o644),
+            ("secrets/postgres-password", 0o640),
+            ("history", 0o755),
+        ] {
+            fs::set_permissions(m.dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(crate::install::open_to_others(&m.dir).len(), 3);
+        m.bring_up(None).unwrap();
+        let open = crate::install::open_to_others(&m.dir);
+        assert!(open.is_empty(), "{open:?}");
     }
 
     #[test]

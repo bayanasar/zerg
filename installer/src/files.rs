@@ -107,6 +107,33 @@ fn has_mode(_: &Path, _: Mode) -> bool {
     true
 }
 
+/// Whether users of the machine other than its owner may do anything with
+/// `path`.
+#[cfg(unix)]
+pub fn others_may(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
+#[cfg(not(unix))]
+pub fn others_may(_: &Path) -> bool {
+    false
+}
+
+/// Leaves `path`, a file or a directory, to its owner alone.
+#[cfg(unix)]
+pub fn close(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if path.is_dir() { 0o700 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn close(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 /// The files under `dir`, at any depth, sorted. None when it is not there.
 pub fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
