@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{organisation}}</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 1rem/1.5 system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+ul.services { list-style: none; padding: 0; }
+ul.services li { margin: .75rem 0; }
+ul.services a { font-weight: 600; font-size: 1.125rem; }
+ul.services span { display: block; opacity: .75; }
+summary { cursor: pointer; padding: .25rem 0; }
+code { font-size: .9em; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>{{organisation}}</h1>
+<ul class="services">
+{{services}}
+</ul>
+
+<h2>The first time on this computer</h2>
+<p>If your browser says that the connection is not private, this computer does not know the certificate of these pages yet. An administrator may have set that up for all computers here; if not:</p>
+<ol>
+<li><p><a href="/ca.crt" download="zerg-ca.crt">Download the certificate</a> (<code>{{start}}/ca.crt</code>).</p></li>
+<li><p>Before you trust it, compare its fingerprint with the one your administrator has: <code>zerg apply</code> and <code>zerg verify</code> show it. Below is where each system shows it to you.</p></li>
+<li>
+<details><summary>Windows</summary>
+<p>In a command prompt where the file is, <code>certutil -decode zerg-ca.crt zerg-ca.der</code> and then <code>certutil -hashfile zerg-ca.der SHA256</code> show the fingerprint. Then open <code>zerg-ca.crt</code> and choose <em>Install Certificate</em>, <em>Local Machine</em>, <em>Place all certificates in the following store</em>, <em>Trusted Root Certification Authorities</em>.</p></details>
+<details><summary>macOS</summary>
+<p>Open the file, which adds it to Keychain Access. Double-click it there to see its SHA-256 fingerprint; under <em>Trust</em>, choose <em>Always Trust</em>.</p></details>
+<details><summary>iPhone and iPad</summary>
+<p>Open this page in Safari and download it. In <em>Settings</em>, open <em>Profile Downloaded</em>; <em>More Details</em> shows the fingerprint. Install it, then turn it on under <em>General</em>, <em>About</em>, <em>Certificate Trust Settings</em>.</p></details>
+<details><summary>Android</summary>
+<p>In <em>Settings</em>, search for <em>CA certificate</em> and install the file from there. <em>Trusted credentials</em>, <em>User</em>, shows its SHA-256 fingerprint.</p></details>
+<details><summary>Linux</summary>
+<p><code>openssl x509 -in zerg-ca.crt -noout -fingerprint -sha256</code> shows the fingerprint. On Debian and Ubuntu, copy the file to <code>/usr/local/share/ca-certificates/</code> and run <code>sudo update-ca-certificates</code>; on Fedora and its relatives, copy it to <code>/etc/pki/ca-trust/source/anchors/</code> and run <code>sudo update-ca-trust</code>.</p></details>
+<details><summary>Firefox, on any system</summary>
+<p>If Firefox still complains: <em>Settings</em>, <em>Privacy &amp; Security</em>, <em>View Certificates</em>, <em>Authorities</em>, <em>Import</em>. <em>View</em> shows the fingerprint.</p></details>
+</li>
+</ol>
+</body>
+</html>

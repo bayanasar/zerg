@@ -265,9 +265,23 @@ impl Answers {
 
     /// What a browser opens to reach the route `host`.
     pub fn public_url(&self, host: &str) -> String {
+        self.public_url_of(&format!("{host}.{}", self.portal_domain))
+    }
+
+    /// The same, by the whole name.
+    pub fn public_url_of(&self, name: &str) -> String {
         match self.entry.https_port {
-            443 => format!("https://{host}.{}", self.portal_domain),
-            port => format!("https://{host}.{}:{port}", self.portal_domain),
+            443 => format!("https://{name}"),
+            port => format!("https://{name}:{port}"),
+        }
+    }
+
+    /// The start page, as a computer that does not trust the install's
+    /// certificates yet can open it.
+    pub fn start_url(&self) -> String {
+        match self.entry.http_port {
+            80 => format!("http://{}", self.portal_domain),
+            port => format!("http://{}:{port}", self.portal_domain),
         }
     }
 }

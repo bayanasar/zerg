@@ -37,8 +37,9 @@ What is here now:
     and `plan.yaml`. Its answers file is the one `plan --answers` reads.
   - `zerg render --answers answers.yaml --out DIR` writes what the services
     run from, and runs nothing: a Compose project (`compose.yaml`, the
-    same bytes for the same answers), the entry's `Caddyfile`, and
-    random secrets made on this machine (`secrets/`, kept on
+    same bytes for the same answers), the entry's `Caddyfile` and its start
+    page, which gives each computer the certificate it must trust and says
+    how, and random secrets made on this machine (`secrets/`, kept on
     every later render). `--manifest FILE` takes another manifest than
     the built-in one. It refuses to run on Windows, where the
     secrets would lack the Unix permissions that are their only

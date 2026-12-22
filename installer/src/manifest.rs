@@ -196,7 +196,7 @@ impl Role {
     /// The files the renderer writes for a container of this role.
     pub fn generated_files(self) -> &'static [&'static str] {
         match self {
-            Role::Entry => &["Caddyfile"],
+            Role::Entry => &["Caddyfile", "index.html"],
             Role::Database => &["databases.sh"],
             Role::Login | Role::LoginSetup | Role::ForwardAuth => &[],
         }
@@ -313,6 +313,16 @@ pub struct Route {
     /// Where the entry sends a browser that asks for `/`, if not `/`.
     #[serde(default)]
     pub home: Option<String>,
+    /// How the start page names it; one without is not on it.
+    #[serde(default)]
+    pub page: Option<Page>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub title: String,
+    pub about: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

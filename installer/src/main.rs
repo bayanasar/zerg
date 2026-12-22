@@ -16,6 +16,7 @@ mod plan;
 mod probe;
 mod render;
 mod secrets;
+mod start_page;
 
 use std::fs;
 use std::io::{self, Write};

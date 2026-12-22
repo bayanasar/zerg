@@ -7,7 +7,7 @@
 //! - `compose.yaml`: a pure function of the manifest, the answers and the
 //!   internal network, so the same three give the same bytes. It holds no
 //!   secret: containers get theirs from `env/<container>.env`.
-//! - `config/<container>/<file>`: the entry's `Caddyfile`,
+//! - `config/<container>/<file>`: the entry's `Caddyfile` and start page,
 //!   the database's `databases.sh`, and the files the manifest itself
 //!   carries. No secret is in them either.
 //! - `secrets/<name>`: see `secrets.rs`.
@@ -426,6 +426,7 @@ impl Renderer<'_> {
         for name in c.role.map_or(&[][..], Role::generated_files) {
             let text = match *name {
                 "Caddyfile" => self.caddyfile(c)?,
+                "index.html" => crate::start_page::start_page(self.m, self.a),
                 "databases.sh" => self.databases_sh(),
                 other => unreachable!("{other} has no renderer"),
             };
@@ -502,8 +503,8 @@ impl Renderer<'_> {
             // Inside, the public names lead to it too: step-ca reaches it
             // by them to check a certificate request, and the services
             // reach the login.
-            internal.aliases = routes(self.m, a)
-                .map(|(_, r)| format!("{}.{}", r.host, a.portal_domain))
+            internal.aliases = std::iter::once(a.portal_domain.clone())
+                .chain(routes(self.m, a).map(|(_, r)| format!("{}.{}", r.host, a.portal_domain)))
                 .collect();
         }
         let mut networks = BTreeMap::from([(INTERNAL, internal)]);
@@ -679,6 +680,32 @@ impl Renderer<'_> {
             443 => name.to_string(),
             port => format!("{name}, {name}:{port}"),
         };
+        // The start page, and with it the certificate to trust, which a
+        // computer that does not trust it yet can only get without https.
+        let ca = entry.tls.as_ref().and_then(|t| {
+            let (dir, file) = t.acme_ca_root.rsplit_once('/')?;
+            Some(format!(
+                "\thandle /ca.crt {{\n\
+                 \t\troot * {dir}\n\
+                 \t\trewrite * /{file}\n\
+                 \t\theader Content-Type application/x-x509-ca-cert\n\
+                 \t\tfile_server\n\
+                 \t}}\n"
+            ))
+        });
+        s += &format!(
+            "\n(start) {{\n{}\
+             \thandle {{\n\
+             \t\troot * /srv\n\
+             \t\trewrite * /index.html\n\
+             \t\tfile_server\n\
+             \t}}\n\
+             }}\n\
+             \nhttp:// {{\n\timport start\n}}\n\
+             \n{} {{\n{import}\timport start\n}}\n",
+            ca.unwrap_or_default(),
+            site(&a.portal_domain)
+        );
         let auth = m
             .wanted(a)
             .find(|(_, c)| c.role == Some(Role::ForwardAuth))
@@ -930,14 +957,15 @@ mod tests {
         let c = caddyfile(&answers());
         assert!(c.contains("\t\t\tdir https://step-ca:9000/acme/acme/directory\n"));
         assert!(c.contains("\t\t\ttrusted_roots /ca-certs/root_ca.crt\n"));
-        // Four routes: neither office nor the gateway is in by default.
+        // The start page and four routes: neither office nor the gateway is
+        // in by default.
         let https = |l: &&str| l.contains("zerg.internal") && !l.starts_with("http://");
         let sites: Vec<&str> = c
             .lines()
             .filter(|l| l.ends_with(" {") && !l.starts_with('\t'))
             .filter(https)
             .collect();
-        assert_eq!(sites.len(), 4, "{sites:?}");
+        assert_eq!(sites.len(), 5, "{sites:?}");
         for site in sites {
             assert!(
                 c.contains(&format!("\n{site}\n\timport certificates\n")),
@@ -970,7 +998,7 @@ mod tests {
         let aliases = s["caddy"]["networks"][INTERNAL]["aliases"]
             .as_sequence()
             .unwrap();
-        for name in ["login.zerg.internal", "wiki.zerg.internal"] {
+        for name in ["zerg.internal", "login.zerg.internal", "wiki.zerg.internal"] {
             assert!(aliases.iter().any(|x| x.as_str() == Some(name)), "{name}");
         }
         assert_eq!(

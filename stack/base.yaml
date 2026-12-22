@@ -80,6 +80,7 @@ services:
           acme_ca_root: /ca-certs/root_ca.crt
         mounts:
           - { file: Caddyfile, at: /etc/caddy/Caddyfile }
+          - { file: index.html, at: /srv/index.html }
           - { data: caddy, at: /data }
           - { data: ca/certs, at: /ca-certs, read_only: true }
         health:
@@ -214,6 +215,7 @@ services:
           login: own
           why: it is the login
           home: /login
+          page: { title: Your account, about: "Your password, and where you are signed in." }
         health:
           test: [wget, -q, -O, /dev/null, "http://127.0.0.1:8640/.well-known/openid-configuration"]
         # It finishes what it is doing on this signal only.
@@ -352,6 +354,7 @@ services:
           port: console
           login: forward_auth
           home: /rustfs/console/
+          page: { title: Object storage, about: "The files the services keep." }
         health:
           test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:9000/health"]
 
@@ -556,6 +559,7 @@ services:
           host: wiki
           port: http
           login: oidc
+          page: { title: Wiki, about: "Pages people write and read together." }
         health:
           test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1/status"]
           start_period: 120s
@@ -646,6 +650,7 @@ services:
           host: gateway
           port: console
           login: forward_auth
+          page: { title: Model gateway, about: "Which language models the services may ask." }
         health:
           test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:8001/"]
           start_period: 120s
@@ -763,6 +768,7 @@ services:
           host: metrics
           port: http
           login: oidc
+          page: { title: Metrics, about: "How the services are doing." }
         health:
           test: [wget, -q, -O, /dev/null, "http://127.0.0.1:3000/api/health"]
           start_period: 60s
