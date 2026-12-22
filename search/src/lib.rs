@@ -4,8 +4,11 @@
 #![cfg(target_os = "linux")]
 
 pub mod access;
+pub mod engine;
 pub mod extract;
 pub mod fold;
 pub mod html;
 pub mod id;
+pub mod index;
 pub mod passage;
+pub mod words;
