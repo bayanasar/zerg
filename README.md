@@ -68,7 +68,8 @@ from its registry, and runs whatever the tag points to: only a release says
 which digest it must have (`digest`, which is `null` in `stack/base.yaml`).
 One image is in no registry: the login, Lair, is Zerg's own and not open
 source. `setup` asks for its image, and
-["The login's image"](#the-logins-image) says what that must hold.
+["The login's image"](#the-logins-image) says how to build it if you have
+Lair's sources. If you do not, install from a release.
 
 ## Installing
 
@@ -299,7 +300,42 @@ that Windows does not have.
 
 A release has it, and its `stack.yaml` names it like every other. In the
 source it has no name: `setup` asks for one, and `answers.yaml` keeps it
-(`images: {lair: …}`), with an exact version. It must hold:
+(`images: {lair: …}`), with an exact version. To build it from Lair's own
+sources, in the directory with their `Cargo.toml`:
+
+1. Build the program, with a current Rust and a C compiler, on Debian 13 or a
+   system no newer: the C library it is linked to must be in the image too.
+
+   ```
+   cargo build --release --locked
+   ```
+
+2. Build the sign-in pages, with Flutter, as `app/README.md` there says. They
+   are then in `app/build/web`.
+
+3. Put this beside `Cargo.toml` as `Dockerfile`:
+
+   ```
+   FROM debian:trixie-slim
+   RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 wget \
+    && rm -rf /var/lib/apt/lists/*
+   COPY target/release/lair /usr/local/bin/lair
+   COPY app/build/web /opt/lair/app
+   COPY services /opt/lair/services
+   ```
+
+4. Build the image, with the version you built, and answer `setup` with that
+   name:
+
+   ```
+   docker build --tag lair:1.0 .
+   ```
+
+   For another machine, push it to a registry of yours under a name there, or
+   carry it over with `docker save` and `docker load`.
+
+However it is built, it must hold:
 
 - `lair` in its `PATH`: `lair serve`, `lair migrate`, `lair apply` and
   `lair setup-link`;
