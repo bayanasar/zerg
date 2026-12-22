@@ -287,8 +287,12 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
         }
     };
     let blueprint = Blueprint::new(&Manifest::base(), &answers, network)?;
-    outside.bring_up(&install, &blueprint, state, passphrase)?;
-    Ok(0)
+    let had = install.applied(Which::Good)?;
+    let done = outside.bring_up(&install, &blueprint, state, passphrase);
+    if done.is_err() && had.is_some_and(|had| had != blueprint) {
+        say("What ran before can be brought back with `zerg rollback`.");
+    }
+    done.map(|()| 0)
 }
 
 impl Outside {
@@ -619,6 +623,71 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
     Ok(FAILED)
 }
 
+pub fn rollback(dir: &Path) -> Result<u8, String> {
+    let install = open(dir)?;
+    Outside::real(install.dir()).rollback(&install)?;
+    Ok(0)
+}
+
+impl Outside {
+    fn rollback(&self, install: &Install) -> Result<(), String> {
+        let current = current(install)?;
+        let down = || -> Result<(), String> {
+            let out = (self.engine)(&current.answers.project).down()?;
+            match out.ok() {
+                true => Ok(()),
+                false => Err(format!(
+                    "the services could not be stopped: {}",
+                    out.stderr.trim()
+                )),
+            }
+        };
+        let to = match install.applied(Which::Good)? {
+            // It never came up: there is nothing to go back to but nothing.
+            None => {
+                (self.say)("Stopping the services");
+                down()?;
+                (self.say)(&format!(
+                    "This install never came up, so there is nothing before it to go back to. Its\n\
+                     services are stopped and removed; `zerg apply` tries again. To be rid of it,\n\
+                     remove these directories, with all that is in them:\n  {}\n  {}\n  {}",
+                    current.answers.data_dir,
+                    current.answers.backup_dir,
+                    install.dir().display()
+                ));
+                return Ok(());
+            }
+            Some(good) if good != current => good,
+            Some(_) => install.applied(Which::Before)?.ok_or(
+                "what runs is the first that was installed: there is nothing before it to go back to",
+            )?,
+        };
+        if to.answers.data_dir != current.answers.data_dir {
+            return Err(format!(
+                "what ran before kept its data in {}, and it is in {} now: move it back as it was moved, and run `zerg apply` with the old answers",
+                to.answers.data_dir, current.answers.data_dir
+            ));
+        }
+        if to.answers.project != current.answers.project {
+            down()?;
+        }
+        if let Some(aside) = install.put_back(&to.answers)? {
+            (self.say)(&format!(
+                "The answers as they were until now are in {}",
+                aside.display()
+            ));
+        }
+        (self.say)("Bringing back what ran before");
+        self.bring_up(install, &to, install.state()?, None)?;
+        (self.say)(
+            "The settings and the versions are those from before; the data is as it was a\n\
+             moment ago. Should a service not read what a newer version wrote, there is a\n\
+             backup from before that version: README.md, \"Restoring\".",
+        );
+        Ok(())
+    }
+}
+
 pub fn backup(dir: &Path, new: bool, passphrase: &Passphrase) -> Result<u8, String> {
     let i = applied(dir)?;
     let container = &i.blueprint.backup;
@@ -780,10 +849,26 @@ mod tests {
             )
         }
 
+        fn rollback(&self) -> Result<(), String> {
+            self.outside().rollback(&self.install())
+        }
+
         fn said(&self) -> String {
             std::mem::take(&mut *self.said.borrow_mut())
         }
 
+        fn login_image(&self, tag: &str) -> String {
+            let image = format!("registry.example/lair:{tag}");
+            let compose = fs::read_to_string(self.dir.join("compose.yaml")).unwrap();
+            assert!(compose.contains(&image), "{image} runs");
+            image
+        }
+
+        fn use_image(&mut self, tag: &str) {
+            self.answers
+                .images
+                .insert("lair".into(), format!("registry.example/lair:{tag}"));
+        }
     }
 
     #[test]
@@ -839,7 +924,7 @@ mod tests {
         let e = m.apply(Some(PHRASE)).unwrap_err();
         assert!(e.contains("https://wiki.zerg.internal answers"), "{e}");
         assert!(!e.contains("#token=") && !m.said().contains("#token="));
-        // It is not said to have come up.
+        // It is not said to have come up, so there is no way back to it.
         assert_eq!(m.install().applied(Which::Good).unwrap(), None);
 
         m.engine.world().pages.clear();
@@ -907,6 +992,65 @@ mod tests {
     }
 
     #[test]
+    fn rolling_back_a_version_that_does_not_come_up() {
+        let mut m = Machine::new("rollback");
+        m.apply(Some(PHRASE)).unwrap();
+        m.use_image("2.0");
+        let sick = Seen {
+            name: "lair".into(),
+            state: "exited".into(),
+            health: String::new(),
+            exit_code: 1,
+            ports: Vec::new(),
+            dir: String::new(),
+        };
+        m.engine.world().sick.insert("lair".into(), sick);
+        assert!(m.apply(None).unwrap_err().contains("lair stopped"));
+        m.login_image("2.0");
+
+        m.engine.world().sick.clear();
+        m.rollback().unwrap();
+        let image = m.login_image("1.0");
+        // The next run does not go to the other version again by itself.
+        assert_eq!(m.install().answers().unwrap().images["lair"], image);
+        let aside = fs::read_to_string(m.dir.join("history/answers-set-aside.yaml")).unwrap();
+        assert!(aside.contains("lair:2.0"));
+
+        // The first that was installed has nothing before it.
+        assert!(m.rollback().unwrap_err().contains("nothing before it"));
+        m.login_image("1.0");
+    }
+
+    #[test]
+    fn rolling_back_one_that_did_come_up_and_forth_again() {
+        let mut m = Machine::new("forth");
+        m.apply(Some(PHRASE)).unwrap();
+        m.use_image("2.0");
+        m.apply(None).unwrap();
+        m.rollback().unwrap();
+        m.login_image("1.0");
+        m.rollback().unwrap();
+        m.login_image("2.0");
+    }
+
+    #[test]
+    fn rolling_back_one_that_never_came_up_stops_it() {
+        let m = Machine::new("never");
+        assert!(m.rollback().unwrap_err().contains("nothing is installed"));
+        let broken = ("exec bookstack".into(), "no".into());
+        m.engine.world().broken.extend([broken]);
+        m.apply(Some(PHRASE)).unwrap_err();
+        m.said();
+        m.rollback().unwrap();
+        assert!(m.engine.log().contains(&"down".to_string()));
+        assert!(m.said().contains(&m.answers.data_dir));
+        assert!(
+            m.dir.join("data").exists(),
+            "the data is left to the person"
+        );
+    }
+
+    #[test]
     fn data_that_was_not_moved_is_not_left_behind() {
         let mut m = Machine::new("moved");
         m.apply(Some(PHRASE)).unwrap();
@@ -920,10 +1064,13 @@ mod tests {
         );
         assert_eq!(m.engine.log(), Vec::<String>::new(), "nothing was started");
 
-        // Stopped, and moved, it goes on.
+        // Stopped, and moved, it goes on; the way back does not lead to
+        // where the data no longer is.
         m.engine.world().seen.clear();
         files::make_private_dir(&m.dir.join("elsewhere")).unwrap();
         m.apply(None).unwrap();
+        let e = m.rollback().unwrap_err();
+        assert!(e.contains("move it back"), "{e}");
     }
 
     #[test]

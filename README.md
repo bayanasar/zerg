@@ -130,6 +130,16 @@ Run `zerg setup` again: it offers what you answered before. Or edit
 versions of the services: run its `zerg apply`. It takes a backup before it
 starts other versions than those that ran.
 
+If you do not like the result, or it does not come up,
+
+```
+zerg rollback
+```
+
+brings back the settings and the versions that ran before. It does not turn
+back the data: should an older version not read what a newer one wrote,
+restore the backup that was taken in between.
+
 `answers.yaml` holds what setup asked, and may also hold:
 
 | Field | What it does |
@@ -222,7 +232,7 @@ the three directories.
 | `answers.yaml` | what you answered |
 | `compose.yaml`, `config/` | what the services run from, written anew by every `zerg apply`. `docker compose ps` and `docker compose logs` work here |
 | `secrets/`, `env/` | every password of the install, made on this machine; only their owner can read them |
-| `state.json`, `history/` | what `zerg` must remember, and what it applied last |
+| `state.json`, `history/` | what `zerg` must remember, and what `zerg rollback` goes back to |
 | `facts.json`, `plan.yaml` | what `zerg setup` found, and its plan |
 
 `zerg` ends with 0 when it is done, 1 when something failed or a check does

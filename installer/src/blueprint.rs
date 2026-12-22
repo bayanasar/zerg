@@ -3,7 +3,8 @@
 //! Everything an install is made of, and what bringing it up takes, worked
 //! out from the manifest and the answers before anything is done. It is a
 //! pure function of the two and the internal network, and holds no secret:
-//! it is kept, so that the next run can tell what it is about to change.
+//! it is kept, so that `zerg rollback` can bring up again what ran before,
+//! whatever the installer that is asked to would make of the answers now.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,8 +123,8 @@ mod tests {
     use crate::fake::{answers, blueprint};
 
     /// As the first version of this installer keeps it in `history/`. It is
-    /// on machines out there: what no longer reads it cannot change those
-    /// installs. A new field needs a default.
+    /// on machines out there: what no longer reads it can neither change
+    /// those installs nor roll them back. A new field needs a default.
     const KEPT: &str = r#"{
       "answers": {
         "version": 1,

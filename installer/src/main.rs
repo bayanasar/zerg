@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Zerg's installer: preflight → plan → a person agrees → apply → verify.
-//! `preflight` reads the machine and changes nothing; `plan` says
+//! Zerg's installer: preflight → plan → a person agrees → apply → verify →
+//! rollback. `preflight` reads the machine and changes nothing; `plan` says
 //! what an install would change; `setup` asks the questions, does both, and
 //! goes on to `apply` if the person agrees, which brings the services up and
 //! waits until they work. `backup` and `restore` are for the day the machine
@@ -117,6 +117,13 @@ enum Cmd {
         #[arg(long)]
         skip_names: bool,
     },
+    /// Bring back the settings and versions that ran before the last apply.
+    ///
+    /// The data stays as it is.
+    Rollback {
+        #[command(flatten)]
+        dir: Dir,
+    },
     /// Take a backup now. One is taken every day without this.
     Backup {
         #[command(flatten)]
@@ -222,6 +229,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
         Cmd::Setup { dir, secret } => commands::setup(&dir.dir, &secret.passphrase()),
         Cmd::Apply { dir, secret } => commands::apply(&dir.dir, &secret.passphrase()),
         Cmd::Verify { dir, skip_names } => commands::verify(&dir.dir, skip_names),
+        Cmd::Rollback { dir } => commands::rollback(&dir.dir),
         Cmd::Backup { dir, new, secret } => commands::backup(&dir.dir, new, &secret.passphrase()),
         Cmd::Restore {
             from,

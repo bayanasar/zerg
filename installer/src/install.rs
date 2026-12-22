@@ -6,8 +6,8 @@
 //! - `answers.yaml`: what the person answered.
 //! - `state.json`: what the installer settled once by itself, or must
 //!   remember from one run to the next.
-//! - `history/current.json`, `good.json`: what was applied last, and the last
-//!   that came up whole.
+//! - `history/current.json`, `good.json`, `before.json`: what was applied
+//!   last, the last that came up whole, and the one before that.
 //!
 //! None of them holds a secret; those are in `secrets/` alone.
 
@@ -76,6 +76,8 @@ pub enum Which {
     Current,
     /// Last of those that came up whole.
     Good,
+    /// Before the last good one.
+    Before,
 }
 
 impl Which {
@@ -83,6 +85,7 @@ impl Which {
         match self {
             Which::Current => "history/current.json",
             Which::Good => "history/good.json",
+            Which::Before => "history/before.json",
         }
     }
 }
@@ -167,9 +170,31 @@ impl Install {
         self.write_json(Which::Current.file(), b)
     }
 
-    /// What was applied last came up whole.
+    /// What was applied last came up whole. The one before it is kept, for
+    /// `zerg rollback`.
     pub fn keep_good(&self, b: &Blueprint) -> Result<(), String> {
+        match self.applied(Which::Good)? {
+            Some(good) if good == *b => return Ok(()),
+            Some(good) => self.write_json(Which::Before.file(), &good)?,
+            None => {}
+        }
         self.write_json(Which::Good.file(), b)
+    }
+
+    /// Makes `a` the answers again. Those that were, if they differ, are set
+    /// aside, in the file it returns.
+    pub fn put_back(&self, a: &Answers) -> Result<Option<PathBuf>, String> {
+        let aside = match answers(&self.dir)? {
+            Some(now) if now != *a => {
+                let path = self.dir.join("history/answers-set-aside.yaml");
+                make_private_dir(&self.dir.join("history"))?;
+                files::write(&path, &now.to_yaml(), Mode::Private)?;
+                Some(path)
+            }
+            _ => None,
+        };
+        self.keep_answers(a)?;
+        Ok(aside)
     }
 
     fn write_json(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
@@ -233,6 +258,46 @@ mod tests {
         drop(first);
         assert_eq!(tell.recv_timeout(limit), Ok("runs"));
         second.join().unwrap();
+    }
+
+    #[test]
+    fn the_last_good_one_and_the_one_before_it_are_kept() {
+        let d = dir("good");
+        let i = open(&d);
+        let with = |tag: &str| {
+            let mut a = some_answers();
+            a.images
+                .insert("lair".into(), format!("registry.example/lair:{tag}"));
+            blueprint(&a)
+        };
+        let (one, two, three) = (with("1"), with("2"), with("3"));
+        assert_eq!(i.applied(Which::Good), Ok(None));
+        i.keep_current(&one).unwrap();
+        i.keep_good(&one).unwrap();
+        // The same again is no other one.
+        i.keep_good(&one).unwrap();
+        assert_eq!(i.applied(Which::Before), Ok(None));
+        i.keep_good(&two).unwrap();
+        i.keep_current(&three).unwrap();
+        assert_eq!(i.applied(Which::Current), Ok(Some(three)));
+        assert_eq!(i.applied(Which::Good), Ok(Some(two)));
+        assert_eq!(i.applied(Which::Before), Ok(Some(one)));
+    }
+
+    #[test]
+    fn answers_are_put_back_and_those_that_were_set_aside() {
+        let d = dir("answers");
+        let i = open(&d);
+        assert!(i.answers().unwrap_err().contains("zerg setup"));
+        let before = some_answers();
+        let mut now = some_answers();
+        now.data_dir = "/mnt/elsewhere".into();
+        i.keep_answers(&now).unwrap();
+        let aside = i.put_back(&before).unwrap().expect("they differ");
+        assert_eq!(i.answers(), Ok(before.clone()));
+        let kept = Answers::from_yaml(&fs::read_to_string(aside).unwrap()).unwrap();
+        assert_eq!(kept, now);
+        assert_eq!(i.put_back(&before), Ok(None));
     }
 
     #[test]
