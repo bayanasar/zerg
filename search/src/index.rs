@@ -28,9 +28,12 @@ use crate::words::STOP_WORDS;
 const FORMAT: u32 = 1;
 
 /// The engine works through tasks in order, and a change of readers must not
-/// wait long behind new text: so writes are kept to this many bytes, and the
-/// next one is not sent before the last is done.
-const MOST_BYTES: usize = 4 << 20;
+/// wait long behind new text: so a write is kept to this many bytes, and the
+/// next one is not sent before the last is done. A few MiB would not be done
+/// much sooner: they hold most of the common words already, and each word's
+/// list, which grows with the index, is written anew. It would only take many
+/// more of them to read everything for the first time.
+const MOST_BYTES: usize = 24 << 20;
 /// Passages in one write that only changes their readers.
 pub const MOST_RECORDS: usize = 5000;
 /// How long the engine may take over one write.
@@ -446,6 +449,9 @@ fn settings() -> Value {
         // Or a text of characters that Japanese also uses is taken for it.
         "localizedAttributes": [{ "attributePatterns": ["*"], "locales": ["cmn"] }],
         "stopWords": STOP_WORDS,
+        // Most of what a write costs, but without it the engine takes a text in
+        // quotes for its words in any order.
+        "proximityPrecision": "byWord",
         // 2026 is not a misspelt 2025.
         "typoTolerance": { "disableOnNumbers": true },
         "facetSearch": false,
