@@ -39,7 +39,10 @@ OpenID Connect provider).
    ```
 
    The last two keep indexing modest: by itself the engine plans with two
-   thirds of the memory it may use and half of the machine's cores.
+   thirds of the memory it may use and half of the machine's cores. It is
+   quickest when its index fits into its memory: about 70 MB for a thousand
+   documents of 2000 characters. With less it works, but
+   [reads from the disk](#100000-documents).
 
 2. The configuration: copy [`config.example.yaml`](config.example.yaml),
    which explains every field, and keep the sources you have.
@@ -94,7 +97,7 @@ filter; in a list of documents whose permissions have just changed and that the
 engine has not caught up with, which are left out by name; and once more for
 every result, against what the service knows at that moment. (After a change to
 more than a thousand documents only the last of the three knows of it, until
-the engine has caught up, which takes it a minute or so: such a document is not
+the engine has caught up, which takes it a minute or two: such a document is not
 shown, but there can be fewer results than there should be.)
 
 **When permissions cannot be read**, the document is hidden:
@@ -115,6 +118,11 @@ The wiki does not log everything: permissions copied from a shelf to its
 books are not there. The service therefore also goes round all books and
 pages, a few at every look, and lists the wiki again every hour. In a wiki of
 a thousand books such a change is noticed within an hour or so.
+
+A look waits until the engine is done with what it is writing. That is a few
+seconds, but while very much is read for the first time it can be minutes. A
+source that has not been looked at for `hide_after_seconds` is then hidden, too,
+until it has been: if that happens, the engine needs more memory.
 
 ## The API
 
@@ -142,7 +150,7 @@ must appear just so, and `-word` leaves out what contains it.
       "doc_id": "0b6a3d0c6f8f4f0f8f0c5d7c9f1e2a3b",
       "snippet": "員工出差的住宿費，每晚上限為八百元，超過部分須經部門主管批准。",
       "highlight": [[11, 13]],
-      "score": 0.87,
+      "score": 0.79,
       "source": {
         "name": "wiki",
         "title": "差旅報銷辦法",
@@ -184,11 +192,11 @@ is taken as plain words; quotes and dashes mean nothing in it.
   "query": "出差住宿費超過上限以後需要誰批准？",
   "passages": [
     {
-      "passage_id": "0b6a3d0c6f8f4f0f8f0c5d7c9f1e2a3b-4",
+      "passage_id": "0b6a3d0c6f8f4f0f8f0c5d7c9f1e2a3b-2",
       "doc_id": "0b6a3d0c6f8f4f0f8f0c5d7c9f1e2a3b",
       "text": "員工出差的住宿費，每晚上限為八百元，超過部分須經部門主管批准。",
       "highlight": [[2, 4], [5, 8], [11, 13], [18, 20], [28, 30]],
-      "score": 0.91,
+      "score": 0.52,
       "source": {
         "name": "wiki",
         "title": "差旅報銷辦法",
@@ -269,11 +277,152 @@ them once in the first place, and compares what comes back itself, by
 Words that mean the same but are written with other words are not found by
 each other: 軟體 finds 软体, not 软件.
 
+## Measurements
+
+Taken in December 2026 on a machine with an AMD Ryzen 9 9900X (20 threads for
+this system, 47 GB of memory) that was busy with other work the whole time. The
+load average is beside each number; over 20 there is more to do than the
+machine can. Everything measured ran at the lowest priority, so the times are
+upper limits. The engine was held to 3 GB of memory, page cache included, unless
+it says otherwise, and to two indexing threads.
+
+The texts are articles of the Chinese Wikipedia in the order of its dump of
+2026-12-01, which are written in Simplified, in Traditional and in both.
+
+### Traditional and Simplified
+
+Fed as it is, the engine misses across the scripts. Of 15 everyday words in
+Traditional and in Simplified, over 8 documents, 6 found nothing in the other
+script. On a larger scale, 1,500 titles were looked for in the text of the
+first 20,000 passages, each typed in both scripts; the share found in the first
+place, and among the first ten (load 55 to 67):
+
+| text in | typed in | engine alone | with one form for both |
+|---|---|---|---|
+| Simplified | Simplified | 94.6 %, 98.9 % | 96.6 %, 99.7 % |
+| Simplified | Traditional | **37.9 %, 62.6 %** | 96.6 %, 99.7 % |
+| Traditional | Simplified | **55.8 %, 76.2 %** | 96.0 %, 100 % |
+| Traditional | Traditional | 87.2 %, 95.8 % | 96.0 %, 100 % |
+| both | Simplified | 86.1 %, 97.5 % | 96.2 %, 100 % |
+| both | Traditional | 67.5 %, 86.9 % | 95.8 %, 99.6 % |
+
+### Questions and searches
+
+[`tests/it/golden`](tests/it/golden) holds 20 documents of a made-up company, 34
+searches and 42 questions whose answer is in a known passage, and 22 questions
+that no document answers. Right means that the passage with the answer came,
+not only its document. The engine alone got the same normalised text and can
+drop words from the end of a question (its default) or the frequent ones first.
+"After a greeting" are the same questions behind
+「你好，我是上個月剛入職的新同事，想請問一下關於公司的規定：」.
+
+Share in the first place, and among the first five:
+
+| | engine, from the end | engine, frequent first | this service |
+|---|---|---|---|
+| *only the 20 documents (load 148 to 153)* | | | |
+| searches | 91 %, 97 % | 88 %, 94 % | 94 %, 100 % |
+| questions | 21 %, 26 % | 31 %, 31 % | 88 %, 95 % |
+| after a greeting | 0 %, 0 % | 2 %, 2 % | 62 %, 88 % |
+| *among 5,000 articles more (load 160 to 167)* | | | |
+| searches | 88 %, 97 % | 88 %, 97 % | 97 %, 100 % |
+| questions | 10 %, 12 % | 17 %, 33 % | 76 %, 93 % |
+| after a greeting | 0 %, 0 % | 0 %, 0 % | 74 %, 83 % |
+
+The ten-word limit is what the engine fails by: a greeting uses it up.
+
+`answerable` was `true` for 40 of the 42 questions with an answer, and for 8 of
+the 22 without one. Among 5,000 articles more it was `true` for all of either
+kind: where there is a text about everything, some passage always holds words
+of the question. So `false` is mostly right, and `true` only says that there is
+something to read. Whether it answers the question is for the reader, or the
+model, to tell.
+
+### 100,000 documents
+
+The first 100,000 articles have 208 million characters and make 878,000 passages.
+Each could be read by all staff and by one of a thousand groups.
+
+| time within which half, and 95 %, were answered (load) | engine in 3 GB | engine and test together in 6 GB |
+|---|---|---|
+| a search, words not asked for before | 178 ms, 923 ms (55) | 121 ms, 523 ms (94) |
+| by a person in 1 group | 78 ms, 247 ms (49) | 56 ms, 160 ms (92) |
+| by a person in 20 groups | 228 ms, 493 ms (52) | 104 ms, 285 ms (82) |
+| by a person in 200 groups | 417 ms, 894 ms (75) | 225 ms, 492 ms (94) |
+| 4 searches at once | 1.1 s, 2.3 s; 3 a second (56) | 0.5 s, 0.9 s; 6 a second (96) |
+| 16 searches at once | 2.7 s, 3.8 s; 5 a second (69) | 1.5 s, 2.7 s; 8 a second (101) |
+| a question of 23 words on average | 0.8 s, 1.5 s (65) | 0.7 s, 1.1 s (76) |
+
+With 6 GB it was quicker although more ran beside it. What a search costs the
+engine says more than how long it took here: one with new words 104 ms of
+processor time and 25 waits for the disk in 6 GB, 283 ms and 97 waits in 3 GB. The
+index is 7 GB, in a file of 15 GB.
+
+- *Filling the index* took 95 minutes in 3 GB (load 80 to 207). A write took
+  longer the larger the index was, up to 218 s towards the end.
+- *The service* holds who may read what in memory: 129 MiB, at most 151. After a
+  restart it answers in 4 to 7 s (load 49 to 86).
+- *Titles*, 500 of them typed in each script, looked for in the text only: the
+  article itself was among the first ten for 95 % of those in Simplified, 95 % in
+  Traditional and 90 % in both, exactly the same whichever script was typed. It
+  came first for 44 to 54 %, as other articles use the word more.
+- *Long questions*, 198 sentences out of the articles: the article came first for
+  96.5 %, among five for 99.5 %. The engine alone, dropping frequent words, has
+  97.5 % and 99 %: ten words are enough where the question uses the very words of
+  the text. Questions people ask, above, do not.
+- *Edits*, in 6 GB, looked at every 15 s: found after 14 s for half of ten, 20 s
+  at most; lost permissions counted after 8 s for half, 14 s at most (load 50).
+- *20,000 documents that lose readers at once*: known at the next look and hidden
+  from then on; the engine had caught up after 104 s, and searches meanwhile
+  took 215 ms for half, 566 ms for 95 % (load 51).
+
+### From an edit to finding it
+
+In a real BookStack of 97 pages, looked at every 15 s as it is by default, 12
+edits and 12 pages closed to everyone, at random moments (load 103): half of
+the edits were found within 15.5 s, all within 18.9 s; half of the pages were
+gone from the results within 14.6 s, all within 22.1 s. Most of that is waiting
+for the next look.
+
+What the engine needs for a change grows with what changes far more than with
+the index. In an index of 190,000 passages (load 127 to 132): 0.3 to 1.2 s for
+the text of one passage, 3.4 s for that of a hundred, 1.1 s for the readers of a
+thousand.
+
+### Reading everything for the first time
+
+What counts is the engine, and how often it is written to, because each larger
+write touches the lists of all common words. The same 190,000 passages took 740 s
+in writes of 4 MiB (load 97 to 143), 223 s in writes of 24 MiB (load 115),
+and 202 s in writes of 64 MiB (load 160), of which one took up to 55 s. The
+service writes 24 MiB at a time. With `proximityPrecision: byAttribute` it would
+have been 79 s (load 98), but then `"exact words"` finds those words in any
+order.
+
+### Measuring again
+
+```
+export ZERG_SEARCH_ENGINE=/path/to/meilisearch
+cargo test --release -p zerg-search --test it measure_questions -- --ignored --nocapture
+export ZERG_SEARCH_DOCUMENTS=articles.jsonl ZERG_SEARCH_MANY=100000
+mkdir index && export ZERG_SEARCH_INDEX=$PWD/index
+cargo test --release -p zerg-search --test it measure_a_large_index -- --ignored --nocapture
+cargo test --release -p zerg-search --test it measure_changes -- --ignored --nocapture
+```
+
+`articles.jsonl` has one JSON object a line, with a `title` and a `text` in
+Markdown; with it, `measure_questions` asks among those documents. The second
+measurement goes on with the index the first has filled; without
+`ZERG_SEARCH_INDEX` each fills one of its own. To hold the engine to 3 GB, let
+`ZERG_SEARCH_ENGINE` name a script with
+`exec systemd-run --user --scope -p MemoryMax=3G /path/to/meilisearch "$@"`.
+
 ## What it does not do
 
 - It reads text. Scanned pages without text are found by their name; there is
   no reading of pictures. Office files, PDF, HTML, Markdown, CSV and plain
-  text are read, other kinds are found by name.
+  text are read; other kinds, and files that need a password to open, are found
+  by name.
 - Of the wiki it reads pages, not attachments, comments or drafts. Text a page
   includes from another page (`{{@12}}`) is found in that other page, whose
   readers may be others.
@@ -352,7 +501,9 @@ repository's README has it, no longer knows which of them is meant:
 - the tables in [`data/opencc`](data/opencc) are from OpenCC 1.4.2, unchanged, Apache-2.0;
 - the Rust libraries it is built from: all under permissive licences (MIT,
   Apache-2.0, BSD, ISC, Zlib, Unicode, CDLA-Permissive), none under GPL, LGPL or
-  AGPL. `cargo metadata` lists them.
+  AGPL. Most of them ask that their notices go with the image; the image has
+  only this repository's licence and OpenCC's so far. `cargo metadata` lists
+  the libraries.
 
 ## Tests
 
@@ -368,3 +519,5 @@ tests start and stop, on a free port with a directory of its own:
 export ZERG_SEARCH_ENGINE=/path/to/meilisearch
 cargo test -p zerg-search --test it engine:: -- --ignored
 ```
+
+Building needs a C compiler, for the cryptography of the connections.
