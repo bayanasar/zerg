@@ -1,0 +1,57 @@
+# The gateway with a database of its own, for running it by itself.
+#
+#   GATEWAY_DIR=/srv/gateway docker compose -f gateway/compose.yaml up -d --build
+#
+# GATEWAY_DIR holds everything that is yours: gateway.yaml, the suppliers'
+# keys, login.secret, database.password and settings.env. README.md says how
+# to make it.
+
+name: zerg-gateway
+
+services:
+  gateway:
+    image: zerg-gateway
+    build:
+      context: ..
+      dockerfile: gateway/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # For the proxy on this machine that puts HTTPS in front.
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8080}:8080"]
+    networks: [inside, outside]
+    volumes:
+      - "${GATEWAY_DIR:?set it to the directory with gateway.yaml}:/config:ro"
+    env_file: ["${GATEWAY_DIR}/settings.env"]
+    environment:
+      ZERG_GATEWAY_DATABASE: postgres://zerg_gateway@postgres/zerg_gateway
+      ZERG_GATEWAY_DATABASE_PASSWORD_FILE: /config/database.password
+      ZERG_GATEWAY_LOGIN_SECRET_FILE: /config/login.secret
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    image: docker.io/library/postgres:18.7-alpine
+    restart: unless-stopped
+    networks: [inside]
+    volumes:
+      - "database:/var/lib/postgresql"
+      - "${GATEWAY_DIR}/database.password:/run/database.password:ro"
+    environment:
+      POSTGRES_USER: zerg_gateway
+      POSTGRES_PASSWORD_FILE: /run/database.password
+    healthcheck:
+      # Over TCP: while first set up, PostgreSQL answers on its socket only.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, zerg_gateway]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+networks:
+  # The database is reached from here only, and reaches nothing outside.
+  inside: { internal: true }
+  outside: {}
+
+volumes:
+  database: {}

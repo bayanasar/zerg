@@ -997,6 +997,17 @@ fn a_key_is_revoked_on_the_command_line() {
 }
 
 #[test]
+fn the_image_is_built_with_the_pinned_rust() {
+    let pinned = include_str!("../../rust-toolchain.toml");
+    let version = pinned
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = \"")?.strip_suffix('"'))
+        .expect("a version");
+    let image = include_str!("../Dockerfile");
+    assert!(image.contains(&format!("library/rust:{version}-")));
+}
+
+#[test]
 fn a_gateway_waits_for_its_database() {
     run(async {
         let mut w = World::unstarted(Config::default()).await;
