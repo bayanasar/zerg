@@ -100,7 +100,8 @@ fn run_programs(programs: PathBuf) -> Server {
     assert!(made.unwrap().success(), "initdb failed");
     let log = fs::File::create(dir.join("log")).unwrap();
     let runs = command("sh")
-        .args(["-c", UNTIL_CLOSED, "sh"])
+        .args(["-c", &format!("{UNTIL_CLOSED}; rm -rf \"$MADE\""), "sh"])
+        .env("MADE", &dir)
         .arg(programs.join("postgres"))
         // On a socket in the directory: no port to find free.
         .args(["-D", "data", "-c", "listen_addresses=", "-k"])
