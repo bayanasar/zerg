@@ -150,8 +150,7 @@ impl Rendered {
             if let Some(parent) = path.parent() {
                 match mode {
                     Mode::Private => make_private_dir(parent)?,
-                    Mode::Public => fs::create_dir_all(parent)
-                        .map_err(|e| format!("{}: {e}", parent.display()))?,
+                    Mode::Public => files::make_dir(parent)?,
                 }
             }
             changed += usize::from(files::write(&path, text, mode)?);

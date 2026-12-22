@@ -213,7 +213,7 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
             .insert(endpoint.to_string(), probe::reachable(endpoint));
     }
     let plan = plan::plan(&facts, &answers)?;
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    files::make_dir(dir)?;
     for (name, text) in [
         (install::ANSWERS, answers.to_yaml()),
         ("facts.json", crate::facts_json(&facts)),

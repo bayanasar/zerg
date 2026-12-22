@@ -2,9 +2,10 @@
 
 //! Writing the install's files. A file is written beside its place and then
 //! put there in one step, so a reader, or a machine that lost power, sees
-//! the old text or the new and never a part of either. A file that already
-//! holds the text is not touched at all: running the installer again
-//! changes nothing.
+//! the old text or the new and never a part of either. Once it is written
+//! it is on the disk, and so is its name: what was made from it since does
+//! not outlive it. A file that already holds the text is not touched at
+//! all: running the installer again changes nothing.
 
 use std::fs;
 use std::io::Write as _;
@@ -31,18 +32,35 @@ impl Mode {
     }
 }
 
+/// Makes `dir`, and its parents.
+pub fn make_dir(dir: &Path) -> Result<(), String> {
+    make(dir, &mut fs::DirBuilder::new())
+}
+
+fn make(dir: &Path, with: &mut fs::DirBuilder) -> Result<(), String> {
+    let new: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .collect();
+    with.recursive(true)
+        .create(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    new.into_iter()
+        .filter_map(Path::parent)
+        .try_for_each(keep_names)
+}
+
 /// Makes `dir`, and its parents, readable by its owner only.
 pub fn make_private_dir(dir: &Path) -> Result<(), String> {
-    let at = |e: std::io::Error| format!("{}: {e}", dir.display());
     let mut b = fs::DirBuilder::new();
-    b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir).map_err(at)?;
+    make(dir, &mut b)?;
     // One that was there before with wider permissions is narrowed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let at = |e: std::io::Error| format!("{}: {e}", dir.display());
         if fs::metadata(dir).map_err(at)?.permissions().mode() & 0o777 != 0o700 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(at)?;
         }
@@ -74,7 +92,52 @@ pub fn write(path: &Path, text: &str, mode: Mode) -> Result<bool, String> {
         let _ = fs::remove_file(&part);
         return Err(at(e));
     }
+    path.parent().map_or(Ok(()), keep_names)?;
     Ok(true)
+}
+
+/// Has the names that are in `dir` now outlast a power cut. A file that is
+/// on the disk whole is lost all the same when the directory it was put in
+/// is still to be written.
+#[cfg(unix)]
+pub fn keep_names(dir: &Path) -> Result<(), String> {
+    let dir = match dir.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => dir,
+    };
+    match fs::File::open(dir).and_then(|d| d.sync_all()) {
+        // Some file systems cannot be told to, and say so.
+        Err(e) if e.kind() != std::io::ErrorKind::InvalidInput => {
+            return Err(format!("{}: {e}", dir.display()))
+        }
+        _ => {}
+    }
+    #[cfg(test)]
+    KEPT.with_borrow_mut(|k| k.push((dir.to_path_buf(), names(dir))));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn keep_names(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directories `keep_names` was asked to keep, with the names each
+    /// had then: no test can cut the power.
+    pub(crate) static KEPT: std::cell::RefCell<Vec<(PathBuf, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Where a file is written before it is put in its place.
@@ -224,6 +287,39 @@ mod tests {
         set(&d, 0o755);
         make_private_dir(&d).unwrap();
         assert_eq!(mode(&d), 0o700);
+    }
+
+    /// The directories kept since this was last asked, with their names.
+    #[cfg(unix)]
+    fn kept() -> Vec<(PathBuf, Vec<String>)> {
+        KEPT.take()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_is_kept_once_it_is_there() {
+        let dir = Scratch::new("files-kept");
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        kept();
+        write(&dir.join("a"), "one", Mode::Private).unwrap();
+        // After it has its name, and not while it has the other.
+        assert_eq!(kept(), [(dir.to_path_buf(), names(&["a"]))]);
+
+        let deep = dir.join("x/y");
+        make_private_dir(&deep).unwrap();
+        assert_eq!(
+            kept(),
+            [
+                (dir.join("x"), names(&["y"])),
+                (dir.to_path_buf(), names(&["a", "x"])),
+            ]
+        );
+        make_dir(&deep).unwrap();
+        assert_eq!(kept(), [], "there was nothing new");
+        // Here, without a word before it, is a directory too.
+        keep_names(Path::new("")).unwrap();
+        assert_eq!(kept()[0].0, Path::new("."));
+        assert!(keep_names(&dir.join("nowhere")).is_err());
     }
 
     #[test]

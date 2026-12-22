@@ -109,7 +109,7 @@ impl Install {
     /// is called if there is one to wait for.
     pub fn open(dir: &Path, waiting: impl FnOnce()) -> Result<Install, String> {
         let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        files::make_dir(&dir)?;
         let path = dir.join(LOCK);
         let at = |e: std::io::Error| format!("{}: {e}", path.display());
         let mut options = fs::OpenOptions::new();

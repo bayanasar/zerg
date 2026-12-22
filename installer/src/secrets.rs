@@ -59,6 +59,10 @@ impl Secrets {
             }
             secrets.values.insert(name.to_string(), value.to_string());
         }
+        // Used from now on, and perhaps made by a run that was stopped
+        // before it had them all on the disk.
+        files::keep_names(dir)?;
+        dir.parent().map_or(Ok(()), files::keep_names)?;
         let mut made = 0;
         for s in needed {
             if !secrets.values.contains_key(&s.name) {
@@ -205,6 +209,29 @@ mod tests {
         let (last, made) = Secrets::open(&dir, &[]).unwrap();
         assert_eq!(made, 0);
         assert_eq!(last.get(&client_secret("wiki")), Some("from-the-login"));
+    }
+
+    /// Lost with the power, a secret that a service already has would lock
+    /// the install out of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_on_the_disk_before_it_is_used() {
+        let scratch = Scratch::new("secrets-kept");
+        let dir = scratch.join("secrets");
+        let kept = |dir: &Path, name: &str| {
+            let is = |(d, names): &(PathBuf, Vec<String>)| d == dir && names.contains(&name.into());
+            files::KEPT.take().iter().any(is)
+        };
+        let (mut s, _) = Secrets::open(&dir, &[&alnum("a")]).unwrap();
+        assert!(kept(&dir, "a"));
+        s.keep("b", "from-the-login").unwrap();
+        assert!(kept(&dir, "b"));
+        // A run may be stopped between a name and its keeping. The next
+        // one finds the secret there, and uses it.
+        Secrets::open(&dir, &[]).unwrap();
+        assert!(kept(&dir, "b"));
+        Secrets::open(&dir, &[]).unwrap();
+        assert!(kept(&scratch, "secrets"));
     }
 
     #[test]
