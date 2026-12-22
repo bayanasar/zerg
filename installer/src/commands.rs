@@ -483,12 +483,12 @@ impl Outside {
                 ),
             );
         }
-        if wants_link {
+        if let (true, Some(lair)) = (wants_link, &blueprint.lair) {
             let link = match link {
                 Some(l) => l,
                 None => {
                     let member = &apply.state.first_admin.as_ref().expect("just seen").member;
-                    blueprint.lair.link(engine, &apply.secrets, member)?
+                    lair.link(engine, &apply.secrets, member)?
                 }
             };
             let who = blueprint
@@ -724,14 +724,14 @@ pub fn passphrase(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
 
 pub fn admin_link(dir: &Path) -> Result<u8, String> {
     let i = applied(dir)?;
+    let Some(lair) = &i.blueprint.lair else {
+        return Err("this install has no login, and so no administrator of one".into());
+    };
     let mut state = i.install.state()?;
     let Some(admin) = &mut state.first_admin else {
         return Err("the login has no first administrator yet: `zerg apply` makes them one".into());
     };
-    let link = i
-        .blueprint
-        .lair
-        .link(&i.engine, &i.secrets, &admin.member)?;
+    let link = lair.link(&i.engine, &i.secrets, &admin.member)?;
     say(&give(&i.install, &link, io::stderr().is_terminal())?);
     admin.link_shown = true;
     i.install.keep_state(&state)?;

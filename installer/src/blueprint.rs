@@ -36,7 +36,9 @@ pub struct Blueprint {
     /// in those the login needs, then, with everything up, in the others.
     pub first: BTreeMap<String, Vec<String>>,
     pub then: BTreeMap<String, Vec<String>>,
-    pub lair: Lair,
+    /// How its login is set up, in a tier that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lair: Option<Lair>,
     /// The container that takes the backups.
     pub backup: String,
     pub entry: Entry,
@@ -88,6 +90,10 @@ impl Blueprint {
         let (_, entry) = m.with_role(Role::Entry).expect("a validated manifest");
         let (_, backup) = m.with_role(Role::Backup).expect("a validated manifest");
         let images: BTreeSet<String> = m.wanted(a).filter_map(|(_, c)| m.image(c, a)).collect();
+        let lair = match m.with_role(Role::Login) {
+            Some(_) => Some(Lair::new(m, a)?),
+            None => None,
+        };
         let mut jobs = of(Kind::Job);
         jobs.insert(render::PREPARE.into());
         Ok(Blueprint {
@@ -105,7 +111,7 @@ impl Blueprint {
             jobs,
             first: setups(false),
             then: setups(true),
-            lair: Lair::new(m, a)?,
+            lair,
             backup: backup.name.clone(),
             entry: Entry {
                 container: entry.name.clone(),
@@ -204,6 +210,7 @@ mod tests {
         let b: Blueprint = serde_json::from_str(KEPT).unwrap();
         assert_eq!(b.names(), ["zerg.example.com", "login.zerg.example.com"]);
         assert_eq!(b.answers.project, "zerg");
+        assert!(b.lair.is_some());
     }
 
     #[test]

@@ -94,18 +94,10 @@ impl Verify<'_> {
         let mut checks = vec![self.services(), self.closed()];
         checks.extend(self.pages());
         checks.push(self.start_page());
-        checks.push(self.login());
-        checks.push(Check::new(
-            "the login knows each service",
-            match self.refused(secrets) {
-                Ok(refused) if refused.is_empty() => Ok(()),
-                Ok(refused) => Err(format!(
-                    "it does not take the secret of {}: `zerg apply` gives a new one",
-                    refused.join(", ")
-                )),
-                Err(e) => Err(e),
-            },
-        ));
+        if self.blueprint.lair.is_some() {
+            checks.push(self.login());
+            checks.push(self.known(secrets));
+        }
         checks.extend(self.backups());
         checks
     }
@@ -276,17 +268,34 @@ impl Verify<'_> {
             .ok_or_else(|| "the login has no address".into())
     }
 
+    fn known(&self, secrets: &Secrets) -> Check {
+        Check::new(
+            "the login knows each service",
+            match self.refused(secrets) {
+                Ok(refused) if refused.is_empty() => Ok(()),
+                Ok(refused) => Err(format!(
+                    "it does not take the secret of {}: `zerg apply` gives a new one",
+                    refused.join(", ")
+                )),
+                Err(e) => Err(e),
+            },
+        )
+    }
+
     /// The services whose id and secret the login does not take. Each asks
     /// it for a token with a code that was never given: a service it knows
-    /// is told that the code is wrong.
+    /// is told that the code is wrong. None where there is no login.
     pub fn refused(&self, secrets: &Secrets) -> Result<Vec<String>, String> {
         #[derive(Deserialize)]
         struct Refusal {
             error: String,
         }
+        let Some(lair) = &self.blueprint.lair else {
+            return Ok(Vec::new());
+        };
         let url = format!("{}/api/oauth/token", self.issuer()?);
         let mut refused = Vec::new();
-        for (key, redirect) in self.blueprint.lair.redirects() {
+        for (key, redirect) in lair.redirects() {
             let (Some(id), Some(secret)) = (
                 secrets.get(&client_id(key)),
                 secrets.get(&client_secret(key)),
@@ -439,9 +448,8 @@ mod tests {
         let engine = Rc::new(Fake::new(&blueprint));
         crate::files::make_private_dir(&dir.join("data")).unwrap();
         let (mut secrets, _) = Secrets::open(&dir.join("secrets"), &[]).unwrap();
-        blueprint
-            .lair
-            .register(&engine, &mut secrets, &[], &mut None)
+        let lair = blueprint.lair.as_ref().unwrap();
+        lair.register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         engine.up(&[]).unwrap();
         engine.world().backup = true;

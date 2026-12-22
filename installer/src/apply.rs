@@ -13,6 +13,7 @@ use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
 use crate::facts::scrub;
 use crate::install::{self, Install, State};
+use crate::lair::Lair;
 use crate::manifest::Bundled;
 use crate::network::{Block, Subnet};
 use crate::render::PREPARE;
@@ -52,17 +53,40 @@ impl Apply<'_> {
         self.claim()?;
         self.install.keep_current(b)?;
 
-        let first: Vec<&str> = b.first.keys().map(String::as_str).collect();
-        (self.say)(&format!("Starting {}", first.join(" and ")));
-        self.start(&first)?;
-        self.run_in(&b.first)?;
+        if !b.first.is_empty() {
+            let first: Vec<&str> = b.first.keys().map(String::as_str).collect();
+            (self.say)(&format!("Starting {}", first.join(" and ")));
+            self.start(&first)?;
+            self.run_in(&b.first)?;
+        }
 
+        let mut link = None;
+        let mut without_hook = Vec::new();
+        if let Some(lair) = &b.lair {
+            (link, without_hook) = self.sign_in(lair, renew)?;
+        }
+
+        (self.say)("Starting every service; the first time takes a few minutes");
+        self.start(&[])?;
+        self.run_in(&b.then)?;
+        if let (Some(lair), false) = (&b.lair, without_hook.is_empty()) {
+            lair.hook(self.engine, &self.secrets, &without_hook)?;
+        }
+        Ok(link)
+    }
+
+    /// Sets the login up, and has it know every service. Returns the first
+    /// administrator's link, if there is one now, and the services that it
+    /// has yet to be told how to reach.
+    fn sign_in(
+        &mut self,
+        lair: &Lair,
+        renew: &[String],
+    ) -> Result<(Option<String>, Vec<String>), String> {
         (self.say)("Setting up the login");
-        self.start(&b.lair.needs.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.start(&lair.needs.iter().map(String::as_str).collect::<Vec<_>>())?;
         let mut admin = None;
-        let registered = b
-            .lair
-            .register(self.engine, &mut self.secrets, renew, &mut admin);
+        let registered = lair.register(self.engine, &mut self.secrets, renew, &mut admin);
         let mut link = None;
         if let Some(a) = admin {
             self.state.first_admin = Some(install::FirstAdmin {
@@ -74,14 +98,7 @@ impl Apply<'_> {
         }
         let without_hook = registered?;
         self.write()?;
-
-        (self.say)("Starting every service; the first time takes a few minutes");
-        self.start(&[])?;
-        self.run_in(&b.then)?;
-        if !without_hook.is_empty() {
-            b.lair.hook(self.engine, &self.secrets, &without_hook)?;
-        }
-        Ok(link)
+        Ok((link, without_hook))
     }
 
     /// Gets the images that are not on this machine yet. Those of a bundle

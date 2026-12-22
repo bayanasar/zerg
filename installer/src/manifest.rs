@@ -476,8 +476,10 @@ pub struct Context {
     pub domain: String,
     /// Public URL by route host.
     pub urls: BTreeMap<String, String>,
-    pub issuer: String,
-    pub login_internal: String,
+    /// Where the login is, for browsers and inside. None in a tier without
+    /// one.
+    pub issuer: Option<String>,
+    pub login_internal: Option<String>,
     pub entry_address: String,
 }
 
@@ -559,14 +561,10 @@ impl Manifest {
         Context {
             domain: answers.portal_domain.clone(),
             // The login names itself by the address browsers reach it at.
-            issuer: route
-                .and_then(|r| urls.get(&r.host))
-                .cloned()
-                .unwrap_or_default(),
+            issuer: route.and_then(|r| urls.get(&r.host)).cloned(),
             login_internal: login
                 .zip(route)
-                .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?)))
-                .unwrap_or_default(),
+                .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?))),
             entry_address: network.entry().to_string(),
             urls,
         }
@@ -641,24 +639,25 @@ impl Manifest {
             }
         }
 
-        // Roles: one entry, one login and the task that sets it up, one
-        // backup, and the others when something needs them.
-        for role in [Role::Entry, Role::Login, Role::LoginSetup, Role::Backup] {
-            let n = self
-                .containers()
+        // Roles: one entry, one backup, and the others when something needs
+        // them. A tier with a login has the task that sets it up too.
+        let having = |role: Role| {
+            self.containers()
                 .filter(|(_, c)| c.role == Some(role))
-                .count();
+                .count()
+        };
+        let mut one = vec![Role::Entry, Role::Backup];
+        if having(Role::Login) + having(Role::LoginSetup) > 0 {
+            one.extend([Role::Login, Role::LoginSetup]);
+        }
+        for role in one {
+            let n = having(role);
             if n != 1 {
                 e.push(format!("{n} containers have the role {role:?}; one must"));
             }
         }
         for role in [Role::ForwardAuth, Role::Database] {
-            if self
-                .containers()
-                .filter(|(_, c)| c.role == Some(role))
-                .count()
-                > 1
-            {
+            if having(role) > 1 {
                 e.push(format!("more than one container has the role {role:?}"));
             }
         }
@@ -913,6 +912,11 @@ impl Manifest {
                     e.push(at("uses a database, but no container has that role".into()));
                 }
             }
+            if c.oidc.is_some() && self.with_role(Role::Login).is_none() {
+                e.push(at(
+                    "is a client of the login, but no container has that role".into(),
+                ));
+            }
             if let Some(o) = &c.oidc {
                 if !label(&o.key) || o.key.len() > 32 {
                     e.push(at(format!(
@@ -1130,10 +1134,14 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
             .find("}}")
             .ok_or_else(|| format!("unclosed placeholder in {text:?}"))?;
         let name = after[..end].trim();
+        let of_login = |value: &Option<String>| {
+            let none = || format!("{{{{{name}}}}}: there is no login to name");
+            value.clone().ok_or_else(none)
+        };
         let value = match name.split_once(':') {
             None if name == "domain" => ctx.domain.clone(),
-            None if name == "issuer" => ctx.issuer.clone(),
-            None if name == "login_internal" => ctx.login_internal.clone(),
+            None if name == "issuer" => of_login(&ctx.issuer)?,
+            None if name == "login_internal" => of_login(&ctx.login_internal)?,
             None if name == "entry_address" => ctx.entry_address.clone(),
             Some(("url", host)) => ctx
                 .urls

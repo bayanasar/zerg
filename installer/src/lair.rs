@@ -487,6 +487,8 @@ mod tests {
         let mut admin = None;
         let without = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut admin)
             .unwrap();
         assert_eq!(without, ["wiki"], "only the wiki has a hook");
@@ -501,6 +503,8 @@ mod tests {
         let mut secrets = dir.secrets();
         let mut admin = None;
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut admin)
             .unwrap();
         assert!(admin.is_none());
@@ -515,6 +519,8 @@ mod tests {
         let engine = Fake::new(&b);
         let mut secrets = dir.secrets();
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         let (wiki, metrics) = (known(&secrets, "wiki"), known(&secrets, "metrics"));
@@ -523,6 +529,8 @@ mod tests {
         let mut secrets = dir.secrets();
         let renew = ["metrics".to_string()];
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &renew, &mut None)
             .unwrap();
         assert_eq!(
@@ -549,6 +557,8 @@ mod tests {
         let engine = Fake::new(&b);
         let mut secrets = dir.secrets();
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         // The login's database is another now: it knows a wiki, and it is
@@ -563,6 +573,8 @@ mod tests {
         engine.log();
         let mut admin = None;
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut admin)
             .unwrap();
         assert_eq!(
@@ -600,6 +612,8 @@ mod tests {
         let mut admin = None;
         let e = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut admin)
             .unwrap_err();
         assert!(e.contains("lair: no"), "{e}");
@@ -614,9 +628,15 @@ mod tests {
         let mut secrets = dir.secrets();
         let without = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
-        b.lair.hook(&engine, &secrets, &without).unwrap();
+        b.lair
+            .as_ref()
+            .unwrap()
+            .hook(&engine, &secrets, &without)
+            .unwrap();
         {
             let w = engine.world();
             assert_eq!(w.login.tokens, ["wiki an-id:a-secret"]);
@@ -635,6 +655,8 @@ mod tests {
         }
         let without = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         assert!(without.is_empty());
@@ -648,12 +670,16 @@ mod tests {
         let mut secrets = dir.secrets();
         engine.world().login.codes.extend([3, 3]);
         b.lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         assert_eq!(engine.log().len(), 3);
         engine.world().login.codes.extend([3; 100]);
         let e = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap_err();
         assert!(e.contains("in time"), "{e}");
@@ -673,6 +699,8 @@ mod tests {
             engine.world().login.codes.push_back(code);
             let e = b
                 .lair
+                .as_ref()
+                .unwrap()
                 .register(&engine, &mut secrets, &[], &mut None)
                 .unwrap_err();
             assert!(e.contains(how) && e.contains("this is why"), "{e}");
@@ -682,6 +710,8 @@ mod tests {
         engine.world().broken.insert("task".into(), said);
         let e = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap_err();
         assert!(e.contains("password [hidden] refused"), "{e}");
@@ -695,6 +725,8 @@ mod tests {
         engine.world().login.says = Some("{\"services\": \"a-secret\"}".into());
         let e = b
             .lair
+            .as_ref()
+            .unwrap()
             .register(&engine, &mut dir.secrets(), &[], &mut None)
             .unwrap_err();
         assert!(e.contains("could not be read"), "{e}");
@@ -707,11 +739,21 @@ mod tests {
         let b = blueprint(&answers());
         let engine = Fake::new(&b);
         let secrets = dir.secrets();
-        let link = b.lair.link(&engine, &secrets, "mem_7").unwrap();
+        let link = b
+            .lair
+            .as_ref()
+            .unwrap()
+            .link(&engine, &secrets, "mem_7")
+            .unwrap();
         assert_eq!(link, "https://login/login/setup#token=mem_7");
         let broken = ("exec lair".into(), "lair: no such member".into());
         engine.world().broken.extend([broken]);
-        let e = b.lair.link(&engine, &secrets, "mem_7").unwrap_err();
+        let e = b
+            .lair
+            .as_ref()
+            .unwrap()
+            .link(&engine, &secrets, "mem_7")
+            .unwrap_err();
         assert!(e.contains("no such member"), "{e}");
     }
 }
