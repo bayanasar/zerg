@@ -1,0 +1,33 @@
+[package]
+name = "zerg-gateway"
+version = "0.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "Zerg's model gateway: one endpoint for the models a company uses, one key a person, department quotas and an audit record"
+
+# The gateway runs on Linux. The workspace is checked for Windows too: there
+# it is a program that says so and needs none of these.
+[target.'cfg(unix)'.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+deadpool-postgres = "0.15"
+futures-util = { version = "0.3", default-features = false }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+maud = { version = "0.28", features = ["axum"] }
+memchr = "2"
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_norway = "0.9"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-jiff-1"] }
+url = { version = "2", features = ["serde"] }
+webpki-roots = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

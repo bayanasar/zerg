@@ -1,0 +1,52 @@
+# The model gateway's configuration. Copy it to gateway.yaml and make it
+# yours. The gateway reads it again when it changes, without a restart; a
+# file with a mistake in it changes nothing. `zerg-gateway check` says what a
+# file means, or what is wrong with it.
+
+# Whoever has the models. Keep those you have an account with.
+suppliers:
+  kimi:
+    # A file with the key from the supplier's console, and nothing else in
+    # it, readable by the gateway's user only. A path that does not start
+    # with / starts at this file's directory.
+    key_file: keys/kimi
+    # Where each protocol starts. Leave one out if the supplier lacks it.
+    openai: https://api.moonshot.cn/v1
+    anthropic: https://api.moonshot.cn/anthropic
+  minimax:
+    key_file: keys/minimax
+    openai: https://api.minimax.cn/v1
+    anthropic: https://api.minimax.cn/anthropic
+  # A model on a machine of your own is one more supplier. Without a key it
+  # may be reached over http://; with one, say `plain_http: true` as well.
+  # house:
+  #   openai: http://models.internal:8000/v1
+  #   anthropic: http://models.internal:8000
+
+# The names programs ask for, and what each is today.
+aliases:
+  default: { supplier: kimi, model: kimi-k3.1-pro }
+  code: { supplier: kimi, model: kimi-k3.1-pro }
+  cheap: { supplier: minimax, model: MiniMax-M3.1-Flash }
+
+# How many tokens a department may use in a month, input and output
+# together, or `unlimited`. A coding agent takes millions a day.
+quotas:
+  # Where the month begins at midnight.
+  time_zone: Asia/Shanghai
+  # For every department not named below, each on its own.
+  default: 50000000
+  departments:
+    # By the name or id the login puts in the `groups` claim.
+    engineering: { name: Engineering, tokens: 500000000 }
+
+# How long a person's key works.
+keys: { days: 90 }
+
+audit:
+  # How long calls stay in the audit.
+  keep_days: 365
+  # Whether prompts and answers are kept too, and for how long.
+  # Administrators can then read them, and people are told so on their page.
+  keep_content: false
+  keep_content_days: 30
