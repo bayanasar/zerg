@@ -326,7 +326,7 @@ async fn hostile_files_end_in_time() {
     let flate = "/Filter/FlateDecode";
     let twice = {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&zeros_deflated(2048, b' ')).unwrap();
+        encoder.write_all(&zeros_deflated(512, b' ')).unwrap();
         encoder.finish().unwrap()
     };
     let cycle = pdf("", &[], b"", "");
@@ -353,9 +353,9 @@ async fn hostile_files_end_in_time() {
         ("a package of 70,000 parts", Kind::Docx, package(&many)),
         ("entities that multiply", Kind::Docx, entities),
         (
-            "a PDF page that inflates to 2 GiB",
+            "a PDF page that inflates to 512 MiB",
             Kind::Pdf,
-            pdf("", &[], &zeros_deflated(2048, b' '), flate),
+            pdf("", &[], &zeros_deflated(512, b' '), flate),
         ),
         (
             "a PDF page packed twice",
@@ -395,10 +395,11 @@ async fn hostile_files_end_in_time() {
             "a\n".repeat(30 << 20).into_bytes(),
         ),
     ];
-    let little = Duration::from_secs(5);
+    // Half of what the largest would take, so that they need not be larger.
+    let (little, memory) = (Duration::from_secs(5), 256 << 20);
     for (what, kind, bytes) in &samples {
         let begun = Instant::now();
-        let answer = read_within(*kind, bytes, little, MEMORY).await;
+        let answer = read_within(*kind, bytes, little, memory).await;
         let took = begun.elapsed();
         let said = match &answer {
             Ok(extract) => format!("{} blocks, cut: {}", extract.blocks.len(), extract.cut),
