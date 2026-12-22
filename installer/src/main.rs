@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use answers::Answers;
+use answers::{Answers, Asking};
 use facts::Facts;
 use manifest::Manifest;
 
@@ -149,10 +149,21 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             let mut facts = probe::preflight(&[]);
             eprint!("{}", facts_summary(&facts));
             let stdin = io::stdin();
+            // On another run the questions offer what was answered before.
+            let file = dir.join("answers.yaml");
+            let before = match file.exists() {
+                true => Answers::from_yaml(&read(&file)?)?,
+                false => Answers::default(),
+            };
             let answers = answers::ask(
                 &mut stdin.lock(),
                 &mut io::stderr(),
-                facts.os.family == "windows",
+                &Asking {
+                    windows: facts.os.family == "windows",
+                    taken: facts.listening_tcp.clone(),
+                    image_of: None,
+                },
+                before,
             )
             .map_err(|e| format!("setup: {e}"))?;
             if let Some(endpoint) = answers.model_provider.endpoint() {
