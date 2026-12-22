@@ -312,7 +312,8 @@ impl World {
         browser.sign_in("mem_ada").await;
         let csv = browser.get("/admin/calls.csv").await;
         assert_eq!(csv.status, 200, "{}", csv.text);
-        let mut lines = csv.text.lines();
+        let text = csv.text.strip_prefix('\u{feff}');
+        let mut lines = text.expect("the mark Excel needs").lines();
         let names: Vec<&str> = lines.next().expect("the names").split(',').collect();
         let mut calls: Vec<BTreeMap<String, String>> = lines
             .map(|line| {

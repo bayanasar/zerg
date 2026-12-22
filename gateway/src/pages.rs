@@ -1099,6 +1099,9 @@ async fn calls_csv(
             })?;
             let mut piece = String::new();
             if first {
+                // Without this mark Excel takes the names in it for another
+                // encoding than UTF-8.
+                piece.push('\u{feff}');
                 piece += &csv_line(COLUMNS.map(String::from));
             }
             for call in &found {
