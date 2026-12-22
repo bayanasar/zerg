@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::answers::{Answers, Landing};
-use crate::facts::{scrub, Facts, FACTS_VERSION};
+use crate::facts::{scrub, Containers, Facts, FACTS_VERSION};
 use crate::manifest::Manifest;
 
 pub const PLAN_VERSION: u32 = 1;
@@ -26,6 +26,9 @@ const MIN_DATA_DISK: u64 = 100 * GIB;
 const GOOD_MEMORY: u64 = 30 * GIB;
 const GOOD_CPUS: u32 = 8;
 const GOOD_DATA_DISK: u64 = 200 * GIB;
+/// The oldest that know everything compose.yaml asks of them.
+const MIN_DOCKER: (u32, u32) = (25, 0);
+const MIN_COMPOSE: (u32, u32) = (2, 24);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Plan {
@@ -224,7 +227,10 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             add(
                 Level::Blocker,
                 "ports",
-                format!("TCP {port} is already in use; the entry needs it"),
+                format!(
+                    "another program uses TCP {port}, which the entry needs: stop that program, \
+                     or run `zerg setup` again, which asks for another port"
+                ),
             );
         }
     }
@@ -232,16 +238,10 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
     // Containers. A Linux made for the install (a Hyper-V virtual machine,
     // or WSL2 set up from Windows) has none yet, whatever Windows has.
     let mut packages = Vec::new();
-    let fresh_linux = facts.os.family == "windows";
-    match (&facts.containers.runtime, facts.containers.denied) {
-        _ if fresh_linux => packages.push("container engine, in the new Linux, from the offline bundle".to_string()),
-        (None, _) => packages.push("container engine, from the offline bundle".to_string()),
-        (Some(r), true) => add(
-            Level::Note,
-            "containers",
-            format!("{r} is installed but this user may not use it; apply runs with administrator rights"),
-        ),
-        (Some(_), false) => {}
+    if facts.os.family == "windows" {
+        packages.push("container engine, in the new Linux".to_string());
+    } else if let Err(why) = engine(&facts.containers) {
+        add(Level::Blocker, "containers", why);
     }
 
     match facts.time.synchronized {
@@ -352,6 +352,64 @@ pub fn plan(facts: &Facts, answers: &Answers) -> Result<Plan, String> {
             license: answers.license_file.is_some(),
         },
     })
+}
+
+/// Whether the container engine is one the install can run on, and if not,
+/// what to do about it.
+fn engine(found: &Containers) -> Result<(), String> {
+    const INSTALL: &str = "https://docs.docker.com/engine/install/";
+    match found.runtime.as_deref() {
+        Some("docker") => {}
+        Some(other) => {
+            return Err(format!(
+                "{other} is here, but the services run on Docker only: install Docker Engine ({INSTALL})"
+            ))
+        }
+        None => {
+            return Err(format!(
+                "Docker is not installed: install Docker Engine ({INSTALL})"
+            ))
+        }
+    }
+    if found.denied {
+        return Err(
+            "this user may not use Docker: run zerg with sudo, or allow the user with \
+             `sudo usermod -aG docker $USER` and sign in again"
+                .into(),
+        );
+    }
+    let Some(server) = &found.server_version else {
+        return Err("Docker is installed but does not answer: start it with \
+             `sudo systemctl enable --now docker`"
+            .into());
+    };
+    if version(server).is_some_and(|v| v < MIN_DOCKER) {
+        return Err(format!(
+            "Docker {server} is too old, {} or later is needed: {INSTALL}",
+            MIN_DOCKER.0
+        ));
+    }
+    match &found.compose_version {
+        None => Err(format!(
+            "Docker's Compose plugin is missing: install the package docker-compose-plugin ({INSTALL})"
+        )),
+        Some(v) if version(v).is_some_and(|v| v < MIN_COMPOSE) => Err(format!(
+            "Docker Compose {v} is too old, {}.{} or later is needed: {INSTALL}",
+            MIN_COMPOSE.0, MIN_COMPOSE.1
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The first two numbers of a version, `26.1.5+dfsg1` or `v2.26.1-4`. One
+/// that does not start like that is not judged.
+fn version(v: &str) -> Option<(u32, u32)> {
+    let mut parts = v
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some((major, minor))
 }
 
 /// Where the services' Linux lives.
@@ -526,6 +584,7 @@ mod tests {
                 runtime: Some("docker".into()),
                 server_version: Some("27".into()),
                 denied: false,
+                compose_version: Some("2.26.1-4".into()),
             },
             network: Network {
                 nameservers: Vec::new(),
@@ -604,6 +663,38 @@ mod tests {
         let mut f = linux();
         f.listening_tcp.push(443);
         assert!(!plan(&f, &answers()).unwrap().ready);
+    }
+
+    #[test]
+    fn an_engine_that_cannot_run_the_services_blocks_and_says_what_to_do() {
+        let ok = linux().containers;
+        assert_eq!(engine(&ok), Ok(()));
+        let with = |edit: fn(&mut Containers)| {
+            let mut c = ok.clone();
+            edit(&mut c);
+            let mut f = linux();
+            f.containers = c.clone();
+            assert!(!plan(&f, &answers()).unwrap().ready, "{c:?}");
+            engine(&c).unwrap_err()
+        };
+        assert!(with(|c| c.runtime = None).contains("not installed: install"));
+        assert!(with(|c| c.runtime = Some("podman".into())).contains("Docker only"));
+        assert!(with(|c| c.denied = true).contains("usermod -aG docker"));
+        assert!(with(|c| c.server_version = None).contains("systemctl enable --now docker"));
+        assert!(
+            with(|c| c.server_version = Some("24.0.9".into())).contains("24.0.9 is too old, 25")
+        );
+        assert!(with(|c| c.compose_version = None).contains("docker-compose-plugin"));
+        assert!(with(|c| c.compose_version = Some("v2.17.3".into())).contains("2.24 or later"));
+    }
+
+    #[test]
+    fn versions_are_compared_as_numbers() {
+        assert_eq!(version("26.1.5+dfsg1"), Some((26, 1)));
+        assert_eq!(version("v2.26.1-4"), Some((2, 26)));
+        assert_eq!(version("27"), Some((27, 0)));
+        assert!(version("2.9.0") < Some(MIN_COMPOSE));
+        assert_eq!(version("dev"), None);
     }
 
     #[test]

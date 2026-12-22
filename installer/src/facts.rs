@@ -87,6 +87,9 @@ pub struct Containers {
     pub server_version: Option<String>,
     /// The runtime is there but this user may not use it.
     pub denied: bool,
+    /// The version of Docker's Compose plugin, when it is there.
+    #[serde(default)]
+    pub compose_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

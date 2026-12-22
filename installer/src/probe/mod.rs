@@ -154,23 +154,26 @@ pub fn preflight(egress: &[String]) -> Facts {
 }
 
 fn containers(unknown: &mut BTreeMap<String, String>) -> Containers {
+    let mut found = Containers {
+        runtime: None,
+        server_version: None,
+        denied: false,
+        compose_version: None,
+    };
     // Podman has no daemon; its client's own version is enough, and running
     // `podman version` could make its storage on first use.
-    let docker_client = run("docker", &["--version"]).filter(|o| o.ok);
-    if docker_client.is_none() {
+    if !run("docker", &["--version"]).is_some_and(|o| o.ok) {
         if run("podman", &["--version"]).is_some_and(|o| o.ok) {
-            return Containers {
-                runtime: Some("podman".into()),
-                server_version: None,
-                denied: false,
-            };
+            found.runtime = Some("podman".into());
         }
-        return Containers {
-            runtime: None,
-            server_version: None,
-            denied: false,
-        };
+        return found;
     }
+    found.runtime = Some("docker".into());
+    // The plugin answers by itself, without the daemon.
+    found.compose_version = run("docker", &["compose", "version", "--short"])
+        .filter(|o| o.ok)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|v| !v.is_empty());
     // Asking Docker's daemon can start it, when systemd listens on its
     // socket for it. Ask only when the daemon already runs.
     if !docker_running() {
@@ -178,37 +181,25 @@ fn containers(unknown: &mut BTreeMap<String, String>) -> Containers {
             "containers".into(),
             "docker is installed and its daemon is not running".into(),
         );
-        return Containers {
-            runtime: Some("docker".into()),
-            server_version: None,
-            denied: false,
-        };
+        return found;
     }
     let Some(out) = run("docker", &["version", "--format", "{{.Server.Version}}"]) else {
         unknown.insert(
             "containers".into(),
             "`docker version` did not answer".into(),
         );
-        return Containers {
-            runtime: Some("docker".into()),
-            server_version: None,
-            denied: false,
-        };
+        return found;
     };
-    let server_version =
+    found.server_version =
         (out.ok && !out.stdout.trim().is_empty()).then(|| out.stdout.trim().to_string());
-    let denied = !out.ok && out.stderr.to_lowercase().contains("permission denied");
-    if !out.ok && !denied {
+    found.denied = !out.ok && out.stderr.to_lowercase().contains("permission denied");
+    if !out.ok && !found.denied {
         unknown.insert(
             "containers".into(),
             format!("`docker version` failed: {}", first_line(&out.stderr)),
         );
     }
-    Containers {
-        runtime: Some("docker".into()),
-        server_version,
-        denied,
-    }
+    found
 }
 
 /// Whether Docker's daemon runs now, found without asking it: from systemd
