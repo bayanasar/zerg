@@ -549,8 +549,9 @@ async fn a_word_that_is_nowhere_does_not_hide_the_others() {
     let shelf = Shelf::default();
     shelf.put("a", "Alpha", "停車證在前台領取。", groups(&["staff"]));
     shelf.put("b", "Beta", "quokka", groups(&["hr"]));
+    shelf.put("c", "Gamma", "walrus", groups(&["staff"]));
     let world = World::start(shelf).await;
-    world.until_indexed(2).await;
+    world.until_indexed(3).await;
     for query in ["quokka 停车证", "zzyzx 停車證", "停车证 zzyzx"] {
         let answer = world.search(&["staff"], query).await;
         assert_eq!(urls(&answer, "results"), ["a"], "{query}");
@@ -560,14 +561,52 @@ async fn a_word_that_is_nowhere_does_not_hide_the_others() {
             "{query}"
         );
     }
+    // Nor does one that is somewhere else. The last word is asked for by
+    // itself in any case, so these are not the last.
+    for query in ["walrus 停车证 zzyzx", "停车证 walrus zzyzx"] {
+        let answer = world.search(&["staff"], query).await;
+        let found: BTreeSet<String> = urls(&answer, "results").into_iter().collect();
+        assert_eq!(
+            found,
+            BTreeSet::from(["a", "c"].map(String::from)),
+            "{query}"
+        );
+    }
     // Quotes and dashes mean what they say.
-    for query in ["\"zzyzx 停车证\"", "zzyzx -前台 停车证"] {
+    let quoted = world.search(&["staff"], "\"前台领取\"").await;
+    assert_eq!(urls(&quoted, "results"), ["a"], "{quoted:#}");
+    for query in ["\"zzyzx 停车证\"", "\"领取前台\"", "zzyzx -前台 停车证"] {
         let answer = world.search(&["staff"], query).await;
         assert_eq!(many(&answer), 0, "{query}: {answer:#}");
     }
 }
 
 /// Page after page gives what one long page does, and each document once.
+async fn pages_fit(world: &World, query: &str, all: usize) {
+    let token = world.provider.token("someone", &["staff"]);
+    let page = async |offset: usize, limit: usize| {
+        let body = json!({ "query": query, "limit": limit, "offset": offset });
+        let (status, answer) = world.post("/v1/search", &token, body).await;
+        assert_eq!(status, 200, "{answer:#}");
+        (urls(&answer, "results"), answer["more"] == true)
+    };
+    let mut found = Vec::new();
+    loop {
+        let (some, more) = page(found.len(), 9).await;
+        found.extend(some);
+        if !more {
+            break;
+        }
+    }
+    let once: BTreeSet<&String> = found.iter().collect();
+    assert_eq!((found.len(), once.len()), (all, all), "{query}: {found:?}");
+    let most = all.min(50);
+    let (long, more) = page(0, 50).await;
+    assert_eq!((&long[..], more), (&found[..most], all > most), "{query}");
+    let (rest, more) = page(most, 50).await;
+    assert_eq!((&rest[..], more), (&found[most..], false), "{query}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the engine: see README.md"]
 async fn pages_of_results_fit_together() {
@@ -580,27 +619,35 @@ async fn pages_of_results_fit_together() {
     }
     let world = World::start(shelf).await;
     world.until_indexed(MANY).await;
-    let token = world.provider.token("someone", &["staff"]);
-    // One of them misspelt.
-    for query in ["walrus", "beaver walruz heron", "\"walrus otter\""] {
-        let page = async |offset: usize, limit: usize| {
-            let body = json!({ "query": query, "limit": limit, "offset": offset });
-            let (status, answer) = world.post("/v1/search", &token, body).await;
-            assert_eq!(status, 200, "{answer:#}");
-            (urls(&answer, "results"), answer["more"] == true)
-        };
-        let mut all = Vec::new();
-        loop {
-            let (some, more) = page(all.len(), 9).await;
-            all.extend(some);
-            if !more {
-                break;
+    for query in ["walrus", "beaver walrus heron", "\"walrus otter\""] {
+        pages_fit(&world, query, MANY).await;
+    }
+}
+
+/// That a passage holds a word which is misspelt in the query, and not only at
+/// its end, is known by the engine's having found it by that word. How many are
+/// asked for must not decide whether it did.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the engine: see README.md"]
+async fn pages_fit_together_when_a_word_is_misspelt() {
+    // Asked for beavers, the engine puts the five first. Asked for walruses,
+    // it puts them after all of the thirty, where only a long page gets to.
+    let both = "beaver tree tree tree walrus";
+    let long = format!("walrus beaver {}", "tree ".repeat(200));
+    let walrus_is_the_rarer = [(30, long.as_str()), (5, both), (10, "beaver otter")];
+    let beaver_is_the_rarer = [(30, "walrus otter"), (5, both), (10, "beaver otter")];
+    for kinds in [walrus_is_the_rarer, beaver_is_the_rarer] {
+        let shelf = Shelf::default();
+        let mut all = 0;
+        for (many, text) in kinds.into_iter().chain([(2, "heron")]) {
+            for _ in 0..many {
+                shelf.put(&all.to_string(), "Animals", text, groups(&["staff"]));
+                all += 1;
             }
         }
-        let once: BTreeSet<&String> = all.iter().collect();
-        assert_eq!((all.len(), once.len()), (MANY, MANY), "{query}");
-        assert_eq!(page(0, 50).await, (all[..50].to_vec(), true), "{query}");
-        assert_eq!(page(50, 50).await, (all[50..].to_vec(), false), "{query}");
+        let world = World::start(shelf).await;
+        world.until_indexed(all).await;
+        pages_fit(&world, "beaver wolrus heron", all).await;
     }
 }
 
