@@ -4,10 +4,7 @@
 # it would have the toolchains of all release targets fetched.
 FROM docker.io/library/rust:1.97.0-slim-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock LICENSE ./
-COPY installer installer
-COPY stack stack
-COPY search search
+COPY . .
 RUN cargo build --release --locked -p zerg-search
 
 FROM docker.io/library/debian:bookworm-slim

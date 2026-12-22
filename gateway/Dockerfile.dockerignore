@@ -1,8 +1,9 @@
 # The image needs the workspace's manifests and this crate. Cargo reads the
-# other crate's manifest too, and looks whether its program is there.
+# manifests of the other crates too, whichever they are, and looks whether
+# their programs are there.
 *
-!Cargo.toml
 !Cargo.lock
+!**/Cargo.toml
+!**/src
 !gateway
-!installer/Cargo.toml
-!installer/src
+target

@@ -1,0 +1,10 @@
+# The image needs the workspace's manifests, this crate and the licence.
+# Cargo reads the manifests of the other crates too, whichever they are, and
+# looks whether their programs are there.
+*
+!Cargo.lock
+!LICENSE
+!**/Cargo.toml
+!**/src
+!search
+target
