@@ -397,7 +397,7 @@ impl View {
 
     fn time(&self, at: Timestamp) -> String {
         at.to_zoned_datetime(self.zone.clone())
-            .strftime("%Y-%m-%d %H:%M")
+            .strftime("%Y-%m-%d %H:%M:%S")
             .to_string()
     }
 
@@ -486,7 +486,7 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                     tr { td { code { (name) } } td { (alias.supplier.name) " " (alias.model) } }
                 }
             }
-            (how_to_use(&app, "<your key>"))
+            (how_to_use(&app, "<your key>", config.aliases.keys()))
             h2 { "This month" }
             p { "You: " (number(person.tokens)) " tokens in " (number(person.calls)) " calls." }
             @if let Some((name, used)) = department {
@@ -506,7 +506,7 @@ async fn home(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     page("Your key", Some((&session, &person.name)), body).into_response()
 }
 
-fn how_to_use(app: &App, key: &str) -> Html {
+fn how_to_use<'a>(app: &App, key: &str, aliases: impl Iterator<Item = &'a String>) -> Html {
     let url = &app.public_url;
     html! {
         h2 { "Use it" }
@@ -514,7 +514,10 @@ fn how_to_use(app: &App, key: &str) -> Html {
         pre { "OPENAI_BASE_URL=" (url) "/v1\nOPENAI_API_KEY=" (key) }
         p { "Programs that speak Anthropic's:" }
         pre { "ANTHROPIC_BASE_URL=" (url) "\nANTHROPIC_AUTH_TOKEN=" (key) }
-        p { "Name one of the models above where a program asks for a model." }
+        p {
+            "Where a program asks for a model, name one of these:"
+            @for alias in aliases { " " code { (alias) } }
+        }
     }
 }
 
@@ -555,7 +558,8 @@ async fn new_key(
     if let Some(word) = cookie(&app, &headers, "session") {
         app.sessions.renew_forms(word);
     }
-    let days = app.live.config().map_or(90, |c| c.key_days);
+    let config = app.live.config();
+    let days = config.as_ref().map_or(90, |c| c.key_days);
     let key = NewKey::make();
     if !or_fail!(app.store.give_key(session.person, &key, days).await) {
         return Redirect::to("/").into_response();
@@ -566,7 +570,7 @@ async fn new_key(
         pre.key { (key.text) }
         p { "It works for " (days) " days. Whoever has it calls in your name: do not share it, "
             "and revoke it here if someone else has seen it." }
-        (how_to_use(&app, &key.text))
+        @if let Some(config) = &config { (how_to_use(&app, &key.text, config.aliases.keys())) }
         p { a href="/" { "Done" } }
     };
     page("Your new key", None, body).into_response()
@@ -647,8 +651,11 @@ async fn overview(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                         td { (alias.supplier.name) }
                         td { (alias.model) }
                         td {
-                            @if alias.supplier.openai.is_some() { "OpenAI " }
-                            @if alias.supplier.anthropic.is_some() { "Anthropic" }
+                            @match (&alias.supplier.openai, &alias.supplier.anthropic) {
+                                (Some(_), Some(_)) => "OpenAI's, Anthropic's",
+                                (Some(_), None) => "OpenAI's",
+                                _ => "Anthropic's",
+                            }
                         }
                     }
                 }
@@ -915,7 +922,7 @@ fn call_row(view: &View, call: &Call) -> Html {
     html! {
         tr {
             td { a href={ "/admin/calls/" (call.id) } { (call.id) } }
-            td { (view.time(call.at)) }
+            td.when { (view.time(call.at)) }
             td {
                 @match &call.name { Some(name) => (name), None => span.quiet { "unknown" } }
             }
@@ -1129,7 +1136,7 @@ async fn acts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             tr { th { "When" } th { "Who" } th { "What" } }
             @for act in &acts {
                 tr {
-                    td { (view.time(act.at)) }
+                    td.when { (view.time(act.at)) }
                     td { (act.by.as_deref().unwrap_or("the command line")) }
                     td {
                         (act.act) " " (act.person.as_deref().unwrap_or(""))

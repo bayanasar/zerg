@@ -6,6 +6,7 @@ nav .who { margin-left: auto; opacity: 0.75; }
 h1 { font-size: 1.5rem; }
 h2 { font-size: 1.15rem; margin-top: 2rem; }
 code, pre { font: 0.9em/1.5 ui-monospace, monospace; }
+code, .when { white-space: nowrap; }
 pre { padding: 0.75rem 1rem; border: 1px solid var(--line); border-radius: 0.4rem; overflow-x: auto; }
 pre.long { white-space: pre-wrap; overflow-wrap: anywhere; }
 .key { font-size: 1.05rem; user-select: all; overflow-wrap: anywhere; }
