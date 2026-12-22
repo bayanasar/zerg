@@ -13,6 +13,9 @@ suppliers:
     # Where each protocol starts. Leave one out if the supplier lacks it.
     openai: https://api.moonshot.cn/v1
     anthropic: https://api.moonshot.cn/anthropic
+    # How long it may send nothing before a call is given up: 900 seconds if
+    # this is left out. A model that thinks first can be silent for minutes.
+    quiet_seconds: 900
   minimax:
     key_file: keys/minimax
     openai: https://api.minimax.cn/v1

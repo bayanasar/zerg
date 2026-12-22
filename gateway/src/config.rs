@@ -617,6 +617,28 @@ quotas:
     }
 
     #[test]
+    fn the_example_has_every_field() {
+        let example = include_str!("../gateway.example.yaml");
+        for unknown in [
+            "x: 1",
+            "suppliers: { a: { x: 1 } }",
+            "aliases: { a: { x: 1 } }",
+            "quotas: { x: 1 }",
+            "quotas: { departments: { a: { x: 1 } } }",
+            "keys: { x: 1 }",
+            "audit: { x: 1 }",
+        ] {
+            // unknown field `x`, expected one of `key_file`, `openai`, ...
+            let e = parse(unknown).err().expect("x is no field");
+            let fields: Vec<&str> = e.split('`').skip(3).step_by(2).collect();
+            assert!(!fields.is_empty(), "{e}");
+            for field in fields {
+                assert!(example.contains(&format!("{field}:")), "{field}");
+            }
+        }
+    }
+
+    #[test]
     fn mistakes_are_named_by_where_they_are() {
         let change = |from: &str, to: &str| {
             assert!(GOOD.contains(from), "{from}");
