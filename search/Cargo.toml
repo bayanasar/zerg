@@ -1,0 +1,44 @@
+[package]
+name = "zerg-search"
+version = "0.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "One search over a company's internal documents, answered by who may read them"
+
+# The service runs on Linux, beside the engine. The workspace is also checked
+# for Windows, for the installer's sake; there this crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+# The engine's own tokenizer, at the engine's version: it says how the engine
+# will cut a question into words.
+charabia = { version = "0.10", default-features = false, features = ["chinese"] }
+chardetng = "1"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+html5ever = "0.40"
+jiff = { version = "1", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+office_oxide = "0.1.17"
+pdf_oxide = { version = "0.3.78", default-features = false }
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+rustix = { version = "1", features = ["process"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["aws-lc-rs", "xml"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+aws-lc-rs = "1"
+flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }

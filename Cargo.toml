@@ -1,5 +1,5 @@
 [workspace]
-members = ["gateway", "installer"]
+members = ["gateway", "installer", "search"]
 resolver = "2"
 
 [profile.release]
