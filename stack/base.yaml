@@ -94,6 +94,13 @@ services:
         licence: Apache-2.0
         memory: 512m
         ports: { acme: 9000 }
+        # The image makes the authority when it first starts, and prints its
+        # password then. That part runs by itself, and not into the log.
+        entrypoint: [bash, -c]
+        command:
+          - |
+            bash /entrypoint.sh true > /dev/null || exit
+            exec step-ca --password-file "$PWDPATH" "$CONFIGPATH"
         env:
           DOCKER_STEPCA_INIT_NAME: Zerg
           DOCKER_STEPCA_INIT_DNS_NAMES: step-ca,localhost
