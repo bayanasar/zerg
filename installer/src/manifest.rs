@@ -31,10 +31,45 @@ pub const RESERVED: [&str; 1] = ["prepare"];
 pub struct Manifest {
     pub version: u32,
     pub tier: String,
+    /// What the machine must have.
+    #[serde(default)]
+    pub machine: Machine,
     /// The container whose image runs jobs the renderer makes itself.
     pub helper: String,
     pub secrets: Vec<Secret>,
     pub services: Vec<Service>,
+}
+
+/// The size of machine a tier runs on, as a company's services need it
+/// unless its manifest says otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    /// GiB, as on the box.
+    pub memory: Size,
+    pub processors: Size,
+    /// GiB free on the disk of the data.
+    pub disk: Size,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Size {
+    /// With less it does not run: refused.
+    pub least: u32,
+    /// With less it runs, but tight: a warning.
+    pub good: u32,
+}
+
+impl Default for Machine {
+    fn default() -> Machine {
+        let size = |least, good| Size { least, good };
+        Machine {
+            memory: size(16, 32),
+            processors: size(4, 8),
+            disk: size(100, 200),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -579,6 +614,19 @@ impl Manifest {
                 "version {} is not {MANIFEST_VERSION}, the one this installer reads",
                 self.version
             ));
+        }
+
+        let machine = &self.machine;
+        for (what, size) in [
+            ("memory", machine.memory),
+            ("processors", machine.processors),
+            ("disk", machine.disk),
+        ] {
+            if size.least == 0 || size.good < size.least {
+                e.push(format!(
+                    "machine {what}: what is good is at least what is least, and that is not 0"
+                ));
+            }
         }
 
         // Names.

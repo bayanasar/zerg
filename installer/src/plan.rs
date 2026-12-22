@@ -11,21 +11,11 @@ use serde::Serialize;
 
 use crate::answers::{tag, Answers, Landing};
 use crate::facts::{scrub, Containers, Facts, FACTS_VERSION};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Role};
 
 pub const PLAN_VERSION: u32 = 1;
 
 const GIB: u64 = 1024 * 1024 * 1024;
-/// Below these the base tier does not run: refused. Memory is counted a
-/// little under the size on the box: a machine sold with 32 GB reports
-/// about 31 GiB once firmware and devices take their share.
-const MIN_MEMORY: u64 = 15 * GIB;
-const MIN_CPUS: u32 = 4;
-const MIN_DATA_DISK: u64 = 100 * GIB;
-/// Below these it runs but tight: a warning.
-const GOOD_MEMORY: u64 = 30 * GIB;
-const GOOD_CPUS: u32 = 8;
-const GOOD_DATA_DISK: u64 = 200 * GIB;
 /// The oldest that know everything compose.yaml asks of them.
 const MIN_DOCKER: (u32, u32) = (25, 0);
 const MIN_COMPOSE: (u32, u32) = (2, 24);
@@ -139,34 +129,48 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
 
     // Size. On Windows the services run in a Linux whose share is set at
     // install, so the whole machine's numbers are an upper bound.
+    let tier = &manifest.tier;
+    let needs = &manifest.machine;
     let mem = facts.memory.total_bytes;
-    if mem < MIN_MEMORY {
+    let memory = needs.memory;
+    if mem < on_the_box(memory.least) {
         add(
             Level::Blocker,
             "memory",
-            format!("{} GiB; the base tier needs 16 GiB", mem / GIB),
+            format!(
+                "{} GiB; the {tier} tier needs {} GiB",
+                mem / GIB,
+                memory.least
+            ),
         );
-    } else if mem < GOOD_MEMORY {
+    } else if mem < on_the_box(memory.good) {
         add(
             Level::Warning,
             "memory",
-            format!("{} GiB; 32 GiB is recommended", mem / GIB),
+            format!("{} GiB; {} GiB is recommended", mem / GIB, memory.good),
         );
     }
     let cpus = facts.cpu.logical;
-    if cpus < MIN_CPUS {
+    if cpus < needs.processors.least {
         add(
             Level::Blocker,
             "cpu",
-            format!("{cpus} logical processors; the base tier needs 4"),
+            format!(
+                "{cpus} logical processors; the {tier} tier needs {}",
+                needs.processors.least
+            ),
         );
-    } else if cpus < GOOD_CPUS {
+    } else if cpus < needs.processors.good {
         add(
             Level::Warning,
             "cpu",
-            format!("{cpus} logical processors; 8 are recommended"),
+            format!(
+                "{cpus} logical processors; {} are recommended",
+                needs.processors.good
+            ),
         );
     }
+    let disk = |gib: u32| u64::from(gib) * GIB;
     if facts.os.family == "linux" {
         match disk_for(facts, &answers.data_dir) {
             Some((mount, _, fs)) if matches!(fs.as_str(), "tmpfs" | "ramfs") => add(
@@ -177,22 +181,24 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
                     answers.data_dir
                 ),
             ),
-            Some((mount, free, _)) if free < MIN_DATA_DISK => add(
+            Some((mount, free, _)) if free < disk(needs.disk.least) => add(
                 Level::Blocker,
                 "disk",
                 format!(
-                    "{} GiB free on {mount} for {}; the base tier needs 100 GiB",
+                    "{} GiB free on {mount} for {}; the {tier} tier needs {} GiB",
                     free / GIB,
-                    answers.data_dir
+                    answers.data_dir,
+                    needs.disk.least
                 ),
             ),
-            Some((mount, free, _)) if free < GOOD_DATA_DISK => add(
+            Some((mount, free, _)) if free < disk(needs.disk.good) => add(
                 Level::Warning,
                 "disk",
                 format!(
-                    "{} GiB free on {mount} for {}; 200 GiB is recommended",
+                    "{} GiB free on {mount} for {}; {} GiB is recommended",
                     free / GIB,
-                    answers.data_dir
+                    answers.data_dir,
+                    needs.disk.good
                 ),
             ),
             Some(_) => {}
@@ -245,7 +251,8 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
     }
 
     // What only a person can answer.
-    if answers.organisation.is_none() || answers.first_admin.is_none() {
+    let login = manifest.with_role(Role::Login).is_some();
+    if login && (answers.organisation.is_none() || answers.first_admin.is_none()) {
         add(
             Level::Blocker,
             "answers",
@@ -295,7 +302,7 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
         ),
     }
 
-    if let Some(domain) = &facts.os.domain {
+    if let (true, Some(domain)) = (login, &facts.os.domain) {
         add(
             Level::Note,
             "directory",
@@ -337,16 +344,16 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
         add(Level::Note, check, format!("not read: {}", scrub(why)));
     }
 
-    // What the services are: the base tier's manifest, as `render` reads it.
-    let mut base: Vec<_> = manifest
+    // What the services are: the tier's manifest, as `render` reads it.
+    let mut wanted: Vec<_> = manifest
         .services
         .iter()
         .filter(|s| s.wanted(answers))
         .collect();
-    base.sort_by(|a, b| a.name.cmp(&b.name));
+    wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut services = Vec::new();
     let mut directories = vec![answers.data_dir.clone(), answers.backup_dir.clone()];
-    for s in base {
+    for s in wanted {
         let data = s
             .keeps_data()
             .then(|| format!("{}/{}", answers.data_dir, s.name));
@@ -363,7 +370,7 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
     let findings: Vec<Finding> = findings.into_iter().collect();
     Ok(Plan {
         version: PLAN_VERSION,
-        tier: "base".into(),
+        tier: tier.clone(),
         target: Target {
             hostname: facts.os.hostname.clone(),
             os: format!("{} {}", facts.os.name, facts.os.version)
@@ -386,6 +393,12 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
             license: answers.license_file.is_some(),
         },
     })
+}
+
+/// The memory a machine sold with `gib` of it reports, once firmware and
+/// devices have taken their share.
+fn on_the_box(gib: u32) -> u64 {
+    u64::from(gib) * GIB / 16 * 15
 }
 
 /// Whether the container engine is one the install can run on, and if not,
