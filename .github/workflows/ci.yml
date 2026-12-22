@@ -23,6 +23,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets --offline --locked -- -D warnings
+      # The model gateway's tests run a PostgreSQL server of their own, which
+      # the runner's image may lack.
+      - name: PostgreSQL for the tests
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
+            SUDO=$(command -v sudo || true)
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq postgresql
+          fi
       - name: Tests
         run: cargo test --offline --locked
       # The Windows probe only compiles for Windows; check it here.

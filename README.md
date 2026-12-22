@@ -37,6 +37,10 @@ What is here now:
     every later render). `--manifest FILE` takes another manifest than
     the built-in one.
   - `apply`, `verify` and `rollback` come in later versions.
+- `gateway/`: Zerg's own model gateway: one address for the models a company
+  uses, a key for each person, quotas for departments and a record of every
+  call. It can be run by itself (`gateway/README.md`, which also says why it
+  is not Higress). The base tier does not run it yet.
 
 ## Bringing up the base tier
 
@@ -44,7 +48,7 @@ On a Linux machine with Docker and Compose v2, as a user who may run
 them:
 
 ```
-cargo run -- render --answers answers.yaml --out /srv/zerg-run
+cargo run --bin zerg -- render --answers answers.yaml --out /srv/zerg-run
 docker compose --project-directory /srv/zerg-run up -d
 docker compose --project-directory /srv/zerg-run ps
 ```
@@ -76,9 +80,9 @@ entry:
 
 ```
 cargo test
-cargo run -- preflight --out facts.json
-cargo run -- plan --facts facts.json --answers installer/answers.example.yaml
-cargo run -- render --answers installer/answers.example.yaml --out out
+cargo run --bin zerg -- preflight --out facts.json
+cargo run --bin zerg -- plan --facts facts.json --answers installer/answers.example.yaml
+cargo run --bin zerg -- render --answers installer/answers.example.yaml --out out
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`.
