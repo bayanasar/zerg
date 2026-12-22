@@ -719,6 +719,14 @@ async fn whole(
         },
         why = running.stopped() => Err(why_stopped(why)),
     };
+    let read = read.map(|body| match &supplier.key {
+        Some(key) => Bytes::from(key.scrub(&body).into_owned()),
+        None => body,
+    });
+    let json = match &read {
+        Ok(body) if status.is_success() => serde_json::from_slice(body).unwrap_or_default(),
+        _ => serde_json::Value::Null,
+    };
     let estimate = |output: i64| {
         let usage = Usage {
             input: call.input,
@@ -731,7 +739,8 @@ async fn whole(
         Ok(body) if !status.is_success() => {
             protocol::supplier_error(&supplier.name, status.as_u16(), retry_after, body)
         }
-        _ => None,
+        _ => protocol::error_inside(&json)
+            .map(|(reason, said)| protocol::of_supplier(&supplier.name, reason, &said)),
     };
     let (end, response) = match (read, refusal) {
         (Err(refusal), _) => (
@@ -739,47 +748,36 @@ async fn whole(
             refusal.response(call.op, Some(call.id)),
         ),
         (Ok(_), Some(refusal)) => {
-            log::warn(format!(
-                "supplier {} answered with status {} ({})",
-                supplier.name,
-                status.as_u16(),
-                refusal.reason.word()
-            ));
+            did_not_do(&supplier.name, status, refusal.reason);
+            let usage = Usage::of_answer(call.op, &json).unwrap_or_default();
             (
-                End::failed(&refusal, (Usage::default(), false)),
+                End::failed(&refusal, (usage, false)),
                 refusal.response(call.op, Some(call.id)),
             )
         }
         (Ok(body), None) => {
-            let body = match &supplier.key {
-                Some(key) => Bytes::from(key.scrub(&body).into_owned()),
-                None => body,
+            let (result, reason) = match status.is_success() {
+                false => ("failed", Some(Reason::SupplierRejected)),
+                // An answer of Responses says in itself that it failed.
+                true if !json["error"].is_null() => ("failed", Some(Reason::SupplierFailed)),
+                true if reply.is_closed() => ("cut", None),
+                true => ("ok", None),
             };
-            let end = if status.is_success() {
-                let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-                let (usage, estimated) = match Usage::of_answer(call.op, &json) {
-                    Some(usage) => (usage, false),
-                    None => {
-                        let mut said = protocol::Rough::default();
-                        said.walk(&json);
-                        estimate(said.tokens())
-                    }
-                };
-                End {
-                    result: if reply.is_closed() { "cut" } else { "ok" },
-                    reason: None,
-                    status: status.as_u16(),
-                    usage,
-                    estimated,
+            let (usage, estimated) = match Usage::of_answer(call.op, &json) {
+                Some(usage) => (usage, false),
+                None if reason.is_some() => (Usage::default(), false),
+                None => {
+                    let mut said = protocol::Rough::default();
+                    said.walk(&json);
+                    estimate(said.tokens())
                 }
-            } else {
-                End {
-                    result: "failed",
-                    reason: Some(Reason::SupplierRejected),
-                    status: status.as_u16(),
-                    usage: Usage::default(),
-                    estimated: false,
-                }
+            };
+            let end = End {
+                result,
+                reason,
+                status: status.as_u16(),
+                usage,
+                estimated,
             };
             call.keep(&body);
             let mut response = Response::new(Body::from(body));
@@ -794,6 +792,16 @@ async fn whole(
         let _ = reply.send(response);
     })
     .await;
+}
+
+/// Tells the administrator that a supplier answered, but did not do what it
+/// was asked.
+fn did_not_do(supplier: &str, status: reqwest::StatusCode, reason: Reason) {
+    log::warn(format!(
+        "supplier {supplier} answered with status {} ({})",
+        status.as_u16(),
+        reason.word()
+    ));
 }
 
 /// The body of an answer, or None if it broke off or never ended.
@@ -828,6 +836,7 @@ async fn stream(
     }
 
     let supplier = call.alias().supplier.clone();
+    let status = answer.status();
     let (events, coming) = mpsc::channel::<Bytes>(16);
     let mut response = Response::new(Body::from_stream(futures_util::stream::unfold(
         coming,
@@ -900,13 +909,17 @@ async fn stream(
             },
             None => event,
         };
-        let seen = watch.see(&event);
-        if seen == Seen::Drop {
-            continue;
-        }
-        call.keep(&event);
-        if seen == Seen::Last {
-            break Stopped::Ended(Some(event));
+        match watch.see(&event) {
+            Seen::Pass => call.keep(&event),
+            Seen::Drop => continue,
+            Seen::Last => {
+                call.keep(&event);
+                break Stopped::Ended(Some(event));
+            }
+            Seen::Error(reason, said) => {
+                did_not_do(&supplier.name, status, reason);
+                break Stopped::By(protocol::of_supplier(&supplier.name, reason, &said));
+            }
         }
         tokio::select! {
             sent = events.send(event) => if sent.is_err() {

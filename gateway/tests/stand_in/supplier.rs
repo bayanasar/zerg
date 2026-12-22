@@ -18,6 +18,10 @@
 //! - `[echo key]`: an answer with the key it was called with in it
 //! - `[status 503]`: that status, with the key in the message
 //! - `[out of credit]`: what Kimi says when an account is empty
+//! - `[error 1008]`: that error as MiniMax's Chat Completions say theirs, by
+//!   a number in an answer with status 200
+//! - `[failed]`: an answer that says in itself that it failed, as those of
+//!   Responses can
 //! - `[elsewhere]`: a redirect to another address
 
 use std::net::SocketAddr;
@@ -143,12 +147,22 @@ async fn answer(
     };
     let told = told(protocol, &body);
     let is = |word: &str| told.contains(word);
-    if let Some(status) = told
-        .split_once("[status ")
-        .and_then(|(_, rest)| rest.get(..3))
-        .and_then(|status| status.parse().ok())
-    {
-        return error(status, &format!("The key {sent} of org-1 did not do."));
+    let number = |word: &str| -> Option<u16> {
+        let (_, rest) = told.split_once(word)?;
+        rest.split_once(']')?.0.parse().ok()
+    };
+    let refusal = format!("The key {sent} of org-1 did not do.");
+    if let Some(status) = number("[status ") {
+        return error(status, &refusal);
+    }
+    if let Some(number) = number("[error ") {
+        let error = json!({ "choices": null, "usage": null,
+            "base_resp": { "status_code": number, "status_msg": refusal } });
+        if body["stream"] == true {
+            let headers = [(header::CONTENT_TYPE, "text/event-stream")];
+            return (headers, format!("data: {error}\n\n")).into_response();
+        }
+        return Json(error).into_response();
     }
     if is("[out of credit]") {
         let error = json!({ "type": "exceeded_current_quota_error",
@@ -183,7 +197,14 @@ async fn answer(
         let events = events(protocol, &model, &text, usage, &body);
         return stream(events, &told, protocol, seen);
     }
-    Json(whole(protocol, &model, &text, usage)).into_response()
+    let mut whole = whole(protocol, &model, &text, usage);
+    if is("[failed]") {
+        whole["status"] = json!("failed");
+        whole["error"] = json!({ "code": "server_error", "message": "It failed." });
+        whole["output"] = json!([]);
+        whole["usage"] = Value::Null;
+    }
+    Json(whole).into_response()
 }
 
 fn error(status: u16, message: &str) -> Response {

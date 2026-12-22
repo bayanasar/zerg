@@ -438,6 +438,51 @@ fn what_a_supplier_says_of_the_key_stays_here() {
 }
 
 #[test]
+fn an_error_that_comes_with_status_200_is_told_as_one() {
+    run(async {
+        let w = World::new().await;
+        let program = w.program(&w.key("mem_bo").await);
+        let errors = [
+            (1000, 502, "failed (error 1000)", "supplier_failed"),
+            (1002, 429, "takes no more calls", "supplier_busy"),
+            (1004, 502, "the gateway's own key", "supplier_refused_key"),
+            (1008, 502, "has run out", "supplier_no_credit"),
+            // About the program's own request: passed on, without the key.
+            (2013, 400, "The key [removed] of org-1", "supplier_rejected"),
+        ];
+        for (number, status, told, _) in errors {
+            let say = format!("[error {number}]");
+            let whole = program.call(Way::Chat, "default", &say, false).await;
+            assert_eq!(whole.status, status, "{say}");
+            let message = whole.error(Way::Chat).1;
+            assert!(message.contains(told), "{message}");
+            assert_eq!(message.contains("org-1"), number == 2013, "{message}");
+
+            let stream = program.call(Way::Chat, "default", &say, true).await;
+            let events = stream.events();
+            assert_eq!(events.len(), 1, "{}", stream.text);
+            assert_eq!(events[0]["error"]["message"], message);
+        }
+
+        // Responses has a form for it, which is passed on.
+        let failed = program
+            .call(Way::Responses, "default", "[failed]", false)
+            .await;
+        assert_eq!(failed.status, 200);
+        assert_eq!(failed.json()["error"]["message"], "It failed.");
+
+        let audit = settled(&w, 11).await;
+        let reasons = errors.iter().flat_map(|error| [error.3; 2]);
+        for (call, reason) in audit.iter().zip(reasons.chain(["supplier_failed"])) {
+            let ended = (&*call["result"], &*call["reason"], &*call["estimated"]);
+            assert_eq!(ended, ("failed", reason, "false"));
+            assert_eq!(tokens(call), 0, "nothing was done: {call:?}");
+        }
+        assert_no_secret(&w, &[&program.key]).await;
+    });
+}
+
+#[test]
 fn a_silent_supplier_is_given_up() {
     run(async {
         let w = World::with(Config {

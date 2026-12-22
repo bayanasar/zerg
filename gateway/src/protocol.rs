@@ -259,6 +259,8 @@ pub enum Seen {
     Drop,
     /// The answer is complete with it.
     Last,
+    /// An error that the protocol's clients would not know for one.
+    Error(Reason, String),
 }
 
 /// Follows a stream: its usage, what it said so far, whether it came to its
@@ -295,6 +297,10 @@ impl Watch {
         let Ok(value) = serde_json::from_slice::<Value>(&data) else {
             return Seen::Pass;
         };
+        if let Some((reason, said)) = error_inside(&value) {
+            self.error = true;
+            return Seen::Error(reason, said);
+        }
         match self.op {
             Operation::Chat => self.chat(&value),
             Operation::Responses => self.responses(&value),
@@ -389,6 +395,8 @@ impl Watch {
     pub fn usage(&self, input: i64) -> (Usage, bool) {
         match self.usage {
             Some(usage) if self.finished => (usage, false),
+            // An error in place of an answer.
+            None if self.error && self.said.tokens() == 0 => (Usage::default(), false),
             seen => {
                 let seen = seen.unwrap_or_default();
                 let usage = Usage {
@@ -490,7 +498,7 @@ impl Reason {
                 "not_found_error",
                 Some(false),
             ),
-            Reason::NotOffered | Reason::BadRequest => {
+            Reason::NotOffered | Reason::BadRequest | Reason::SupplierRejected => {
                 Telling(400, REQUEST, self.word(), REQUEST, Some(false))
             }
             Reason::TooLarge => {
@@ -510,10 +518,9 @@ impl Reason {
                 "rate_limit_error",
                 None,
             ),
-            Reason::SupplierUnreachable
-            | Reason::SupplierFailed
-            | Reason::SupplierRejected
-            | Reason::StreamBroken => Telling(502, SERVER, self.word(), "api_error", None),
+            Reason::SupplierUnreachable | Reason::SupplierFailed | Reason::StreamBroken => {
+                Telling(502, SERVER, self.word(), "api_error", None)
+            }
         }
     }
 }
@@ -617,47 +624,68 @@ pub fn identify(response: &mut Response, op: Operation, call: Option<i64>) {
 
 /// What to tell a program when `supplier` answered with an error status.
 /// None: what the supplier said, which is about the program's own request.
-/// Whatever is about the company's account there is said in the gateway's
-/// words, since the supplier's name the account, and could name the key.
 pub fn supplier_error(
     supplier: &str,
     status: u16,
     retry_after: Option<u64>,
     body: &[u8],
 ) -> Option<Refusal> {
-    let refusal = match status {
-        401..=403 => Refusal::new(
-            Reason::SupplierRefusedKey,
-            format!(
-                "The model supplier {supplier} does not accept the gateway's own key. \
-                 This is for the gateway's administrator to put right, not your key."
-            ),
-        ),
-        429 if out_of_credit(body) => Refusal::new(
-            Reason::SupplierNoCredit,
-            format!(
-                "The company's account at the model supplier {supplier} has run out. \
-                 Tell the gateway's administrator."
-            ),
-        ),
-        429 => Refusal {
-            reason: Reason::SupplierBusy,
-            message: format!(
-                "The model supplier {supplier} takes no more calls from the company at \
-                 the moment. Try again shortly."
-            ),
-            retry_after,
-        },
+    let reason = match status {
+        401..=403 => Reason::SupplierRefusedKey,
+        429 if out_of_credit(body) => Reason::SupplierNoCredit,
+        429 => Reason::SupplierBusy,
         400..=499 => return None,
-        _ => Refusal {
-            reason: Reason::SupplierFailed,
-            message: format!(
-                "The model supplier {supplier} failed (status {status}). Try again shortly."
-            ),
-            retry_after,
-        },
+        _ => Reason::SupplierFailed,
     };
+    let mut refusal = of_supplier(supplier, reason, &format!("status {status}"));
+    if matches!(reason, Reason::SupplierBusy | Reason::SupplierFailed) {
+        refusal.retry_after = retry_after;
+    }
     Some(refusal)
+}
+
+/// Why `supplier` did not do what it was asked. `said` is its own account of
+/// it. What is about the company's account there is told without that: it
+/// names the account, and could name the key.
+pub fn of_supplier(supplier: &str, reason: Reason, said: &str) -> Refusal {
+    let message = match reason {
+        Reason::SupplierRefusedKey => format!(
+            "The model supplier {supplier} does not accept the gateway's own key. \
+             This is for the gateway's administrator to put right, not your key."
+        ),
+        Reason::SupplierNoCredit => format!(
+            "The company's account at the model supplier {supplier} has run out. \
+             Tell the gateway's administrator."
+        ),
+        Reason::SupplierBusy => format!(
+            "The model supplier {supplier} takes no more calls from the company at \
+             the moment. Try again shortly."
+        ),
+        Reason::SupplierRejected => {
+            format!("The model supplier {supplier} does not take this request: {said}.")
+        }
+        _ => format!("The model supplier {supplier} failed ({said}). Try again shortly."),
+    };
+    Refusal::new(reason, message)
+}
+
+/// The error in an answer that came with status 200. MiniMax's Chat
+/// Completions say theirs so, by a number in `base_resp`; what each means is
+/// on its page of error codes.
+pub fn error_inside(answer: &Value) -> Option<(Reason, String)> {
+    let error = &answer["base_resp"];
+    let number = error["status_code"].as_i64().filter(|n| *n != 0)?;
+    let reason = match number {
+        // The key, or a plan that does not have the model.
+        1004 | 2049 | 2057 | 2061 | 2068 => Reason::SupplierRefusedKey,
+        1008 | 2053 | 2067 => Reason::SupplierNoCredit,
+        1002 | 1041 | 2045..=2047 | 2056 | 2062 => Reason::SupplierBusy,
+        // Its length, its form, what it is about, or a model that is gone.
+        1026 | 1027 | 1039 | 1042 | 1046 | 2013 | 2014 | 2022 | 2069 => Reason::SupplierRejected,
+        _ => return Some((Reason::SupplierFailed, format!("error {number}"))),
+    };
+    let text = error["status_msg"].as_str().unwrap_or("no reason given");
+    Some((reason, format!("{text} (error {number})")))
 }
 
 /// Whether a supplier's 429 is about money, which waiting does not bring.
@@ -910,6 +938,48 @@ mod tests {
         ] {
             assert!(watch(op, request.clone(), &[event]).0.error, "{op:?}");
         }
+    }
+
+    #[test]
+    fn an_error_with_status_200_is_one() {
+        let answer = |number: i64| {
+            json!({"choices": null, "usage": null,
+                "base_resp": {"status_code": number, "status_msg": "it says why"}})
+        };
+        let reason = |number| error_inside(&answer(number)).map(|(reason, _)| reason);
+        assert_eq!(reason(0), None);
+        assert_eq!(error_inside(&json!({"choices": []})), None);
+        assert_eq!(error_inside(&Value::Null), None);
+        for (number, expected) in [
+            (1002, Reason::SupplierBusy),
+            (1004, Reason::SupplierRefusedKey),
+            (1008, Reason::SupplierNoCredit),
+            (2013, Reason::SupplierRejected),
+            (1000, Reason::SupplierFailed),
+            (9999, Reason::SupplierFailed),
+        ] {
+            assert_eq!(reason(number), Some(expected), "{number}");
+        }
+
+        // Only what it says of the request is passed on.
+        let told = |number| {
+            let (reason, said) = error_inside(&answer(number)).unwrap();
+            of_supplier("one", reason, &said).message
+        };
+        assert!(told(2013).ends_with("this request: it says why (error 2013)."));
+        assert!(told(1000).contains("failed (error 1000)"));
+        for number in [1000, 1002, 1004, 1008] {
+            assert!(!told(number).contains("it says why"), "{number}");
+        }
+
+        // In a stream too, and nothing was used if nothing came before it.
+        let request = json!({"model": "m", "stream": true});
+        let word = json!({"choices": [{"delta": {"content": "Hello"}}]});
+        let (w, seen) = watch(Operation::Chat, request.clone(), &[answer(1008)]);
+        assert!(matches!(seen[0], Seen::Error(Reason::SupplierNoCredit, _)));
+        assert_eq!(w.usage(1000), (Usage::default(), false));
+        let (w, _) = watch(Operation::Chat, request, &[word, answer(1027)]);
+        assert_eq!(w.usage(1000).0.input, 1000);
     }
 
     #[test]

@@ -311,6 +311,7 @@ stand-in, which follows these pages.
 | Models `MiniMax-M4`, `MiniMax-M4-Highspeed`, `MiniMax-M3.1-Flash`, `MiniMax-M3`, by Messages, Chat Completions and Responses. | docs/guides/text-models-matrix |
 | OpenAI's protocol at `https://api.minimax.cn/v1`, Anthropic's at `https://api.minimax.cn/anthropic`. | docs/api-reference/text-openai-api, docs/api-reference/text-anthropic-api |
 | Outside China the address is `api.minimax.io`. | platform.minimax.io, the same pages |
+| Chat Completions say an error with status 200 and a number in `base_resp`. The gateway makes a real error of it, with a status programs know. | docs/api-reference/text-chat-openai, docs/api-reference/errorcode |
 | `count_tokens` is offered. | docs/api-reference/text-chat-anthropic-count-tokens |
 | The key of a subscription and one that is paid by use are not interchangeable. For programs in production they name the one paid by use. | docs/m-plan/faq |
 
