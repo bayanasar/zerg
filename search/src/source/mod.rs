@@ -9,6 +9,8 @@
 //! the same for all of them: reads what is new or changed, changes the
 //! readers of what is not, and removes what is gone.
 
+pub mod bookstack;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -78,6 +80,12 @@ pub trait Source: Send + Sync {
     /// The names this person is let in by here, from what the last look saw.
     /// It must not wait for the source: it is asked at every search.
     fn names(&self, person: &Person) -> Names;
+}
+
+/// Limits a request can run into are the same everywhere.
+pub(crate) fn unreachable(what: &str, error: reqwest::Error) -> SourceError {
+    // The address can hold a signature.
+    SourceError::Down(format!("{what}: {}", chain(&error.without_url())))
 }
 
 /// The error with its causes: the outermost alone says little.
