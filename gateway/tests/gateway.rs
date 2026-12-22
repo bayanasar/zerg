@@ -1019,6 +1019,23 @@ fn a_gateway_waits_for_its_database() {
 }
 
 #[test]
+fn an_older_gateway_does_not_touch_newer_tables() {
+    run(async {
+        let mut w = World::new().await;
+        w.signal("-TERM");
+        assert!(w.ended().await.success());
+        let newer = "insert into migrations (number) values (1000)";
+        w.database.query(newer).await;
+        w.spawn();
+        until("it says why it does not serve", || async {
+            w.log().contains("from a newer version").then_some(())
+        })
+        .await;
+        assert_eq!(w.log().matches("serves on").count(), 1);
+    });
+}
+
+#[test]
 fn without_its_database_no_call_goes_unrecorded() {
     run(async {
         let w = World::new().await;
