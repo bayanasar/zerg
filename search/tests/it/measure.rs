@@ -16,7 +16,7 @@ use zerg_search::index::Query;
 use zerg_search::words;
 
 use crate::engine::{golden, papers};
-use crate::support::{free_port, groups, http, Shelf, World, KEY};
+use crate::support::{free_port, groups, http, Engine, Shelf, World, KEY};
 
 #[derive(Deserialize)]
 struct Article {
@@ -61,6 +61,33 @@ fn memory(process: u32) -> String {
         field("RssAnon:"),
         field("VmHWM:"),
     )
+}
+
+/// What a process has used so far: processor time in milliseconds, and how
+/// often it had to wait for a page of its files. Unlike the time that passes,
+/// neither depends much on what else the machine does.
+struct Used(f64, u64);
+
+impl Used {
+    fn by(process: u32) -> Used {
+        let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap();
+        // What follows the name, which is in brackets, begins with field 3.
+        let fields = stat.rsplit(')').next().unwrap().split_whitespace();
+        let fields: Vec<u64> = fields.skip(1).map(|n| n.parse().unwrap_or(0)).collect();
+        let field = |n: usize| fields[n - 4];
+        // The kernel counts time in hundredths of a second for everyone.
+        Used((field(14) + field(15)) as f64 * 10.0, field(12))
+    }
+
+    /// Since then, for each of so many requests.
+    fn since(&self, process: u32, many: usize) -> String {
+        let now = Used::by(process);
+        format!(
+            "each {:.1} ms of the engine's processor time and {:.1} waits for its disk",
+            (now.0 - self.0) / many as f64,
+            (now.1 - self.1) as f64 / many as f64
+        )
+    }
 }
 
 fn disk(path: &std::path::Path) -> u64 {
@@ -204,7 +231,11 @@ async fn measure_a_large_index() {
     );
 
     let begun = Instant::now();
-    let world = World::looking_every(EVERY, shelf.clone(), 20 * EVERY).await;
+    let engine = match std::env::var_os("ZERG_SEARCH_INDEX") {
+        Some(directory) => Engine::over(directory.into(), None).await,
+        None => Engine::start().await,
+    };
+    let world = World::with(engine, EVERY, shelf.clone(), 20 * EVERY).await;
     let mut said = Instant::now();
     loop {
         let known = world.service().catalog.read().unwrap().len();
@@ -249,10 +280,12 @@ async fn measure_a_large_index() {
             }
         }
     }
-    let step = (titles.len() / 1000).max(1);
-    let titles: Vec<_> = titles.into_iter().step_by(step).take(1000).collect();
+    let step = (titles.len() / 500).max(1);
+    let titles: Vec<_> = titles.into_iter().step_by(step).take(500).collect();
     let mut hits: BTreeMap<String, Hits> = BTreeMap::new();
     let mut times = Vec::new();
+    let engine = world.engine.process();
+    let used = Used::by(engine);
     for (i, simplified, traditional) in &titles {
         let right = DocId::new("shelf", &id(*i));
         let written = script.of(&articles[*i].text);
@@ -270,6 +303,7 @@ async fn measure_a_large_index() {
     for (what, hits) in &hits {
         hits.say(what, 10);
     }
+    println!("  {}", used.since(engine, times.len()));
     println!("searches one after another: {} {}", spread(times), load());
 
     // As many groups as a person may be in.
@@ -281,11 +315,13 @@ async fn measure_a_large_index() {
         let names: Vec<String> = (0..in_groups).map(|i| format!("group-{i}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut times = Vec::new();
-        for word in words.iter().take(300) {
+        let used = Used::by(engine);
+        for word in words.iter().take(200) {
             let begun = Instant::now();
             world.search(&names, word).await;
             times.push(begun.elapsed());
         }
+        println!("  {}", used.since(engine, times.len()));
         println!(
             "a person in {in_groups} groups: {} {}",
             spread(times),
@@ -297,7 +333,7 @@ async fn measure_a_large_index() {
     for at_once in [4, 16] {
         let mut times = Vec::new();
         let begun = Instant::now();
-        for some in words[..words.len().min(800)].chunks(at_once) {
+        for some in words.chunks(at_once) {
             let world = &world;
             let answers = some.iter().map(|word| async move {
                 let begun = Instant::now();
@@ -344,9 +380,7 @@ async fn measure_a_large_index() {
     // A change that reaches a fifth of all documents.
     let changed = many / 5;
     let begun = Instant::now();
-    for i in 0..changed {
-        shelf.set_access(&id(i), groups(&["board"]));
-    }
+    shelf.set_access_of((0..changed).map(id), groups(&["board"]));
     let mut times = Vec::new();
     let mut known = None;
     loop {
@@ -467,7 +501,7 @@ async fn long_questions(world: &World, articles: &[Article]) {
     let mut engines = Hits::default();
     let mut times = Vec::new();
     let mut lengths = Vec::new();
-    let step = (articles.len() / 600).max(1);
+    let step = (articles.len() / 300).max(1);
     for (i, article) in articles.iter().enumerate().step_by(step) {
         let sentences = article.text.split(['。', '\n']);
         let Some(sentence) = sentences

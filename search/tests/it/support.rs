@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,7 +78,9 @@ pub fn free_port() -> u16 {
 /// The engine, on a port and with a data directory of its own.
 pub struct Engine {
     child: Child,
-    data: tempfile::TempDir,
+    data: PathBuf,
+    /// Removes it when the engine is gone.
+    _temporary: Option<tempfile::TempDir>,
     pub url: String,
 }
 
@@ -85,9 +88,14 @@ pub const KEY: &str = "a-key-for-tests-only";
 
 impl Engine {
     pub async fn start() -> Engine {
+        let temporary = tempfile::tempdir().unwrap();
+        Engine::over(temporary.path().into(), Some(temporary)).await
+    }
+
+    /// Over an index that is there already, or in an empty directory.
+    pub async fn over(data: PathBuf, temporary: Option<tempfile::TempDir>) -> Engine {
         let program = std::env::var("ZERG_SEARCH_ENGINE")
             .expect("ZERG_SEARCH_ENGINE names the engine's program: see README.md");
-        let data = tempfile::tempdir().unwrap();
         let address = format!("127.0.0.1:{}", free_port());
         let child = Command::new(program)
             .args(["--no-analytics", "--env", "production", "--master-key", KEY])
@@ -98,7 +106,7 @@ impl Engine {
                 "--max-indexing-memory",
                 "1GiB",
             ])
-            .current_dir(data.path())
+            .current_dir(&data)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -106,6 +114,7 @@ impl Engine {
         let engine = Engine {
             child,
             data,
+            _temporary: temporary,
             url: format!("http://{address}"),
         };
         let health = format!("{}/health", engine.url);
@@ -134,7 +143,7 @@ impl Engine {
     }
 
     pub fn data(&self) -> &std::path::Path {
-        self.data.path()
+        &self.data
     }
 
     pub async fn index(&self) -> Index {
@@ -323,9 +332,17 @@ impl Shelf {
     }
 
     pub fn set_access(&self, id: &str, access: Access) {
+        self.set_access_of([id.to_string()], access);
+    }
+
+    /// Of all of these at once: a look sees all of it or nothing.
+    pub fn set_access_of(&self, ids: impl IntoIterator<Item = String>, access: Access) {
         let mut shelf = self.0.lock().unwrap();
         shelf.changes += 1;
-        shelf.papers.get_mut(id).unwrap().access = Arc::new(access);
+        let access = Arc::new(access);
+        for id in ids {
+            shelf.papers.get_mut(&id).unwrap().access = access.clone();
+        }
     }
 
     pub fn remove(&self, id: &str) {
@@ -439,12 +456,18 @@ impl World {
     }
 
     pub async fn hiding_after(shelf: Shelf, hide_after: Duration) -> World {
-        World::looking_every(Duration::from_millis(100), shelf, hide_after).await
+        let engine = Engine::start().await;
+        World::with(engine, Duration::from_millis(100), shelf, hide_after).await
     }
 
-    pub async fn looking_every(every: Duration, shelf: Shelf, hide_after: Duration) -> World {
+    pub async fn with(
+        engine: Engine,
+        every: Duration,
+        shelf: Shelf,
+        hide_after: Duration,
+    ) -> World {
         let mut world = World {
-            engine: Engine::start().await,
+            engine,
             provider: Provider::start(Signer::elliptic("1")).await,
             shelf,
             url: String::new(),
