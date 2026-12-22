@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -36,6 +37,8 @@ const FORMAT: u32 = 1;
 const MOST_BYTES: usize = 24 << 20;
 /// Passages in one write that only changes their readers.
 pub const MOST_RECORDS: usize = 5000;
+/// Requests to the engine at once, for one search.
+const REQUESTS: usize = 4;
 /// How long the engine may take over one write.
 const PATIENCE: Duration = Duration::from_secs(600);
 
@@ -317,8 +320,15 @@ impl Index {
         Ok(())
     }
 
-    /// Puts all these questions at once.
+    /// The answers, in the order of the queries. The engine works through the
+    /// queries of one request one after another, so they go in several.
     pub async fn search(&self, queries: &[Query<'_>]) -> Result<Vec<Answer>, EngineError> {
+        let in_one = queries.len().div_ceil(REQUESTS).max(1);
+        let parts = queries.chunks(in_one).map(|part| self.ask(part));
+        Ok(try_join_all(parts).await?.into_iter().flatten().collect())
+    }
+
+    async fn ask(&self, queries: &[Query<'_>]) -> Result<Vec<Answer>, EngineError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
