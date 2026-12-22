@@ -45,6 +45,7 @@ impl Apply<'_> {
     pub fn bring_up(&mut self, renew: &[String]) -> Result<Option<String>, String> {
         let b = self.blueprint;
         self.fetch()?;
+        self.back_up_before_new_versions()?;
         self.install.keep_current(b)?;
         self.write()?;
 
@@ -108,6 +109,25 @@ impl Apply<'_> {
         Ok(())
     }
 
+    /// Newer versions change what they keep, and an older one may not read
+    /// it after: the way back is a backup from just before.
+    fn back_up_before_new_versions(&self) -> Result<(), String> {
+        let Some(good) = self.install.applied(install::Which::Good)? else {
+            return Ok(());
+        };
+        if good.images == self.blueprint.images {
+            return Ok(());
+        }
+        let up = |s: &Seen| s.name == good.backup && s.state == "running";
+        if !self.engine.seen()?.iter().any(up) {
+            return Ok(());
+        }
+        (self.say)("Backing up, before other versions are started");
+        crate::backup::now(self.engine, &self.secrets, &good.backup).map_err(|e| {
+            format!("{e}\nNothing was changed: the way back from other versions is a backup from before them.")
+        })
+    }
+
     /// Writes the files the containers run from, with the secrets there are
     /// by now.
     fn write(&self) -> Result<usize, String> {
@@ -165,7 +185,11 @@ impl Apply<'_> {
                         ("exited" | "dead", _) => return Err(self.explain(s)),
                         _ => waiting.push(s),
                     }
-                } else if s.state == "running" && matches!(s.health.as_str(), "" | "healthy") {
+                } else if s.state == "running"
+                    // What is wrong with the backups is mended and told once
+                    // everything else runs.
+                    && (matches!(s.health.as_str(), "" | "healthy") || **name == b.backup)
+                {
                     down_since.remove(*name);
                 } else {
                     // One that is starting may take its time; one that fell
@@ -382,7 +406,7 @@ fn parse_routes(table: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::Provider;
+    use crate::answers::{Answers, Provider};
     use crate::fake::{answers, blueprint, Fake};
     use crate::files::Scratch;
     use crate::install::Which;
@@ -420,6 +444,12 @@ mod tests {
         }
     }
 
+    fn at(log: &[String], line: &str) -> usize {
+        log.iter()
+            .position(|l| l.starts_with(line))
+            .unwrap_or_else(|| panic!("no {line:?} in {log:#?}"))
+    }
+
     #[test]
     fn the_databases_come_first_then_the_login_then_the_rest() {
         let dir = Dir::new("order");
@@ -434,7 +464,7 @@ mod tests {
         let log = engine.log();
         let order = [
             "pull ",
-            "up postgres",
+            "up mariadb postgres",
             "exec postgres sh /zerg/databases.sh",
             "up postgres lair-migrate prepare",
             "task lair-apply",
@@ -461,6 +491,7 @@ mod tests {
             log.iter().filter(|l| l.starts_with("pull ")).count(),
             b.images.len()
         );
+        assert!(at(&log, "exec mariadb sh /zerg/restore.sh") < at(&log, "task lair-apply"));
 
         // Every client has what the login made for it.
         let clients = engine.world().login.clients.clone();
@@ -635,6 +666,44 @@ mod tests {
         assert!(!engine.log().iter().any(|l| l.contains("--rotate")));
         let install = Install::open(&dir.0, || {}).unwrap();
         assert_eq!(install.applied(Which::Good).unwrap(), Some(b));
+    }
+
+    #[test]
+    fn a_backup_comes_before_other_versions() {
+        let dir = Dir::new("versions");
+        let mut a: Answers = answers();
+        let old = blueprint(&a);
+        let engine = Fake::new(&old);
+        dir.run(&engine, &old).0.unwrap();
+        engine.log();
+        a.images
+            .insert("lair".into(), "registry.example/lair:1.1".into());
+        let new = blueprint(&a);
+
+        // One that fails keeps the old version running, with its files.
+        let compose = || std::fs::read_to_string(dir.0.join("compose.yaml")).unwrap();
+        engine
+            .world()
+            .broken
+            .insert("exec restic".into(), "the disk is gone".into());
+        let e = dir.run(&engine, &new).0.unwrap_err();
+        assert!(
+            e.contains("the disk is gone") && e.contains("Nothing was changed"),
+            "{e}"
+        );
+        assert!(compose().contains("lair:1.0") && !compose().contains("lair:1.1"));
+
+        engine.world().broken.clear();
+        engine.log();
+        dir.run(&engine, &new).0.unwrap();
+        let log = engine.log();
+        assert!(at(&log, "exec restic sh /zerg/backup.sh now locked") < at(&log, "up "));
+        assert!(compose().contains("lair:1.1"));
+
+        // Another answer with the same versions takes none.
+        a.organisation = Some("Acme and Sons".into());
+        dir.run(&engine, &blueprint(&a)).0.unwrap();
+        assert!(!engine.log().iter().any(|l| l.contains("backup.sh")));
     }
 
     #[test]

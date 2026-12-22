@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::answers::Answers;
+use crate::backup;
 use crate::blueprint::Blueprint;
 use crate::engine::Engine;
 use crate::secrets::{client_id, client_secret, Secrets};
@@ -103,6 +104,7 @@ impl Verify<'_> {
                 Err(e) => Err(e),
             },
         ));
+        checks.extend(self.backups());
         checks
     }
 
@@ -137,7 +139,8 @@ impl Verify<'_> {
                 Some(s) if job && s.state == "exited" && s.exit_code == 0 => {}
                 Some(_) if job => wrong.push(format!("{name} did not end well")),
                 Some(s) if s.state != "running" => wrong.push(format!("{name} is {}", s.state)),
-                Some(s) if !matches!(s.health.as_str(), "" | "healthy") => {
+                // The backups are looked at by themselves.
+                Some(s) if !matches!(s.health.as_str(), "" | "healthy") && *name != b.backup => {
                     wrong.push(format!("{name} is {}", s.health));
                 }
                 Some(_) => {}
@@ -317,6 +320,24 @@ impl Verify<'_> {
         Ok(refused)
     }
 
+    pub fn backups(&self) -> Vec<Check> {
+        let container = &self.blueprint.backup;
+        let taken = || match backup::wrong(self.engine, container)? {
+            Some(why) => Err(why),
+            None if backup::taken(self.engine, container)? => Ok(()),
+            None => Err("there is none yet: `zerg backup` takes one".into()),
+        };
+        let opens = || match backup::begun(self.engine, container)? {
+            false => Err("there are none to open".into()),
+            true if backup::has_passphrase(self.engine, container)? => Ok(()),
+            true => Err("none is set: `zerg passphrase` sets one".into()),
+        };
+        vec![
+            Check::new("there is a backup of the last day", taken()),
+            Check::new("a recovery passphrase opens the backups", opens()),
+        ]
+    }
+
     /// Whether each name leads to this install, looked up as this machine
     /// looks up names.
     pub fn names(&self) -> Check {
@@ -460,6 +481,12 @@ mod tests {
             .register(&engine, &mut secrets, &[], &mut None)
             .unwrap();
         engine.up(&[]).unwrap();
+        engine.world().backup = true;
+        engine.world().backups = true;
+        engine.world().keys = vec![
+            ("one".into(), "root".into()),
+            ("two".into(), "recovery".into()),
+        ];
         Install {
             entry: Entry::new(&blueprint, engine.clone()),
             dir,
@@ -508,7 +535,7 @@ mod tests {
         assert_eq!(i.wrong(), Vec::new());
         // Every page was asked of the entry itself.
         assert!(i.entry.asked.borrow().iter().all(|(at, _)| *at == here()));
-        assert!(i.verify().all(&i.secrets).len() >= 8);
+        assert!(i.verify().all(&i.secrets).len() >= 10);
     }
 
     #[test]
@@ -611,6 +638,19 @@ mod tests {
         let another = CA.replace("MIIB", "MIIC");
         i.answers_with("http://zerg.internal/ca.crt", page(200, None, &another));
         assert!(i.only().1.contains("not this install's"));
+    }
+
+    #[test]
+    fn a_backup_that_is_late_or_that_no_one_can_open_does_not_pass() {
+        let i = install("late");
+        i.engine.world().trouble = Some("its disk is not connected".into());
+        assert!(i.only().1.contains("not connected"));
+        i.engine.world().trouble = None;
+        i.engine.world().backup = false;
+        assert!(i.only().1.contains("none yet"));
+        i.engine.world().backup = true;
+        i.engine.world().keys.pop();
+        assert!(i.only().1.contains("zerg passphrase"));
     }
 
     #[test]

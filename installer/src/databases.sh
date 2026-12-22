@@ -15,4 +15,13 @@ ALTER ROLE :"name" PASSWORD :'password';
 SELECT format('CREATE DATABASE %I OWNER %I', :'name', :'name')
 	WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'name') \gexec
 SQL
+	# A restored backup brings a dump of it. It is read as one transaction:
+	# cut short, it leaves the database empty, and the next run reads it.
+	dump=/dumps/postgres/$1.sql
+	[ -e "$dump" ] || return 0
+	tables=$(ask --dbname "$1" --no-align --tuples-only --command \
+		"SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')")
+	[ "$tables" = 0 ] || return 0
+	ask --dbname "$1" --single-transaction --file "$dump" > /dev/null
+	echo "$1: filled from its dump"
 }

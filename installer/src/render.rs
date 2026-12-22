@@ -8,8 +8,8 @@
 //!   internal network, so the same three give the same bytes. It holds no
 //!   secret: containers get theirs from `env/<container>.env`.
 //! - `config/<container>/<file>`: the entry's `Caddyfile` and start page,
-//!   the database's `databases.sh`, and the files the manifest itself
-//!   carries. No secret is in them either.
+//!   the database's `databases.sh`, the list of what the backup leaves out,
+//!   and the files the manifest itself carries. No secret is in them either.
 //! - `secrets/<name>`: see `secrets.rs`.
 //! - `env/<container>.env`: the secret variables of each container.
 //!
@@ -435,6 +435,7 @@ impl Renderer<'_> {
                 "Caddyfile" => self.caddyfile(c)?,
                 "index.html" => crate::start_page::start_page(self.m, self.a),
                 "databases.sh" => self.databases_sh(),
+                "not-backed-up" => self.not_backed_up(),
                 other => unreachable!("{other} has no renderer"),
             };
             files.insert((*name).into(), text);
@@ -544,6 +545,8 @@ impl Renderer<'_> {
                     (_, Some(f), _) => (format!("./{}", config_path(c, f)), true),
                     (_, _, Some(Root::Data)) => (a.data_dir.clone(), mt.read_only),
                     (_, _, Some(Root::Backup)) => (a.backup_dir.clone(), mt.read_only),
+                    // Compose takes it from where the project is.
+                    (_, _, Some(Root::Install)) => (".".into(), true),
                     _ => unreachable!("a validated mount has a source"),
                 };
                 format!("{source}:{}{}", mt.at, if ro { ":ro" } else { "" })
@@ -776,8 +779,9 @@ impl Renderer<'_> {
     // --------------------------------------------------------- database
 
     /// Run in PostgreSQL at every `zerg apply`: one role and one database
-    /// for each container that asks for one. The passwords come from the
-    /// environment, not from this file.
+    /// for each container that asks for one, and, for a database that is
+    /// still empty, what a restored backup has for it. The passwords come
+    /// from the environment, not from this file.
     fn databases_sh(&self) -> String {
         let mut s = format!("#!/bin/sh\n# {HEADER}\n{}", include_str!("databases.sh"));
         for d in self.databases() {
@@ -788,6 +792,27 @@ impl Renderer<'_> {
             );
         }
         s
+    }
+
+    // --------------------------------------------------------- backup
+
+    /// What the services' data has that the backup leaves out, as the
+    /// container that takes it sees the data directory.
+    fn not_backed_up(&self) -> String {
+        let at = self
+            .m
+            .with_role(Role::Backup)
+            .and_then(|(_, c)| c.mounts.iter().find(|mt| mt.root == Some(Root::Data)))
+            .map_or("", |mt| mt.at.as_str());
+        self.m
+            .services
+            .iter()
+            .flat_map(|s| {
+                s.not_backed_up
+                    .iter()
+                    .map(move |p| format!("{at}/{}/{p}\n", s.name))
+            })
+            .collect()
     }
 }
 
@@ -931,6 +956,7 @@ mod tests {
         }
         assert_eq!(image("caddy"), "registry.example.com/caddy:2.11.9");
         assert_eq!(image(PREPARE), "registry.example.com/caddy:2.11.9");
+        assert_eq!(image("postgres-dump"), image("postgres"));
     }
 
     #[test]
@@ -1267,6 +1293,29 @@ mod tests {
             "login-db-password"
         );
         assert_eq!(r.env["lair"]["PGPASSWORD"], "login-db-password");
+    }
+
+    #[test]
+    fn the_backup_leaves_out_what_its_dumps_hold_and_never_the_master_key() {
+        let r = rendered(&manifest(), &answers());
+        let list = &r.files["config/restic/not-backed-up"];
+        for out in [
+            "/data/database/pg",
+            "/data/wiki/mariadb",
+            "/data/cache/valkey",
+        ] {
+            assert!(list.lines().any(|l| l == out), "{out} in {list}");
+        }
+        assert!(!list.contains("/login/"), "{list}");
+        let s = services(&manifest(), &answers());
+        let mounts: Vec<&str> = s["restic"]["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(mounts.contains(&"/srv/zerg-test/data:/data:ro"));
+        assert!(mounts.contains(&".:/install:ro"));
     }
 
     #[test]

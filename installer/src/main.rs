@@ -4,7 +4,8 @@
 //! `preflight` reads the machine and changes nothing; `plan` says
 //! what an install would change; `setup` asks the questions, does both, and
 //! goes on to `apply` if the person agrees, which brings the services up and
-//! waits until they work.
+//! waits until they work. `backup` and `restore` are for the day the machine
+//! is lost.
 
 // On Windows the program makes the plan and stops there: what brings an
 // install up is compiled for it, so that it stays able to, and never run.
@@ -12,6 +13,7 @@
 
 mod answers;
 mod apply;
+mod backup;
 mod blueprint;
 mod browser;
 mod commands;
@@ -40,6 +42,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use answers::Answers;
+use commands::Passphrase;
 use facts::Facts;
 use manifest::Manifest;
 use network::Subnet;
@@ -53,7 +56,7 @@ const BLOCKED: u8 = 4;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Zerg's installer: it plans, brings up, and checks the base tier on one machine"
+    about = "Zerg's installer: it plans, brings up, checks, backs up and restores the base tier on one machine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -68,6 +71,20 @@ struct Dir {
     dir: PathBuf,
 }
 
+#[derive(Args)]
+struct Secret {
+    /// Read the recovery passphrase from the first line of this file,
+    /// instead of asking for it.
+    #[arg(long, value_name = "FILE")]
+    recovery_passphrase_file: Option<PathBuf>,
+}
+
+impl Secret {
+    fn passphrase(self) -> Passphrase {
+        Passphrase::from(self.recovery_passphrase_file)
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Ask the questions, show the plan, and install if you agree.
@@ -77,6 +94,8 @@ enum Cmd {
     Setup {
         #[command(flatten)]
         dir: Dir,
+        #[command(flatten)]
+        secret: Secret,
     },
     /// Bring the install up, or in line with its answers, and wait until it
     /// works.
@@ -86,6 +105,8 @@ enum Cmd {
     Apply {
         #[command(flatten)]
         dir: Dir,
+        #[command(flatten)]
+        secret: Secret,
     },
     /// Check that everything works, as the people who use it would find it.
     Verify {
@@ -95,6 +116,57 @@ enum Cmd {
         /// are made.
         #[arg(long)]
         skip_names: bool,
+    },
+    /// Take a backup now. One is taken every day without this.
+    Backup {
+        #[command(flatten)]
+        dir: Dir,
+        /// Start a new set of backups, when the disk with the old ones is
+        /// gone for good.
+        #[arg(long)]
+        new: bool,
+        #[command(flatten)]
+        secret: Secret,
+    },
+    /// Make an install again from its backups, with the recovery passphrase.
+    ///
+    /// Starts nothing: `zerg apply` does, in the new directory.
+    Restore {
+        /// The directory the backups are in.
+        #[arg(long)]
+        from: PathBuf,
+        /// Only list the backups there are.
+        #[arg(long)]
+        list: bool,
+        /// Which backup, as `--list` names it.
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+        /// The directory of the new install.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Where to put its data, if not where it was.
+        #[arg(long)]
+        data_dir: Option<String>,
+        /// Where to keep its backups from now on, if not in --from.
+        #[arg(long)]
+        backup_dir: Option<String>,
+        /// Another name for it, to try a backup beside the install it is
+        /// from.
+        #[arg(long)]
+        project: Option<String>,
+        /// Another image of restic to read them with, as from a registry of
+        /// your own.
+        #[arg(long)]
+        image: Option<String>,
+        #[command(flatten)]
+        secret: Secret,
+    },
+    /// Choose another recovery passphrase for the backups.
+    Passphrase {
+        #[command(flatten)]
+        dir: Dir,
+        #[command(flatten)]
+        secret: Secret,
     },
     /// Make a new link with which the first administrator chooses a
     /// password, when nobody else can let them in.
@@ -147,9 +219,34 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> Result<u8, String> {
     match cmd {
-        Cmd::Setup { dir } => commands::setup(&dir.dir),
-        Cmd::Apply { dir } => commands::apply(&dir.dir),
+        Cmd::Setup { dir, secret } => commands::setup(&dir.dir, &secret.passphrase()),
+        Cmd::Apply { dir, secret } => commands::apply(&dir.dir, &secret.passphrase()),
         Cmd::Verify { dir, skip_names } => commands::verify(&dir.dir, skip_names),
+        Cmd::Backup { dir, new, secret } => commands::backup(&dir.dir, new, &secret.passphrase()),
+        Cmd::Restore {
+            from,
+            list,
+            snapshot,
+            dir,
+            data_dir,
+            backup_dir,
+            project,
+            image,
+            secret,
+        } => commands::restore(
+            commands::RestoreArgs {
+                from,
+                list,
+                snapshot,
+                dir,
+                data_dir,
+                backup_dir,
+                project,
+                image,
+            },
+            &secret.passphrase(),
+        ),
+        Cmd::Passphrase { dir, secret } => commands::passphrase(&dir.dir, &secret.passphrase()),
         Cmd::AdminLink { dir } => commands::admin_link(&dir.dir),
         Cmd::Preflight { out, egress } => {
             announce(&egress);

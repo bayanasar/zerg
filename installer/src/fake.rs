@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! For the tests: an engine, and in it a login, that only remember what
-//! they are asked, and an entry that answers as theirs would.
+//! For the tests: an engine, and in it a login and a backup, that only
+//! remember what they are asked, and an entry that answers as theirs would.
 //! With them an install's order, and what it does when something fails, are
 //! tested without starting anything.
 
@@ -53,6 +53,14 @@ pub struct World {
     pub sick: BTreeMap<String, Seen>,
     pub messages: BTreeMap<String, String>,
     pub login: Login,
+    /// Whether there are backups in the backup directory, whether this
+    /// install took one, what is wrong with them, and who opens them.
+    pub backups: bool,
+    pub backup: bool,
+    /// Whether their disk was connected after the container started.
+    pub connected: bool,
+    pub trouble: Option<String>,
+    pub keys: Vec<(String, String)>,
     /// Pages the entry answers with instead of those that work.
     pub pages: BTreeMap<String, Page>,
 }
@@ -221,6 +229,16 @@ impl Engine for Fake {
         Ok(output(0, "", ""))
     }
 
+    fn restart(&self, container: &str) -> Result<Output, String> {
+        if let Err(broken) = self.act(format!("restart {container}")) {
+            return Ok(broken);
+        }
+        let mut w = self.world();
+        // Only now does it see a disk that was connected since it started.
+        w.backups |= std::mem::take(&mut w.connected);
+        Ok(output(0, "", ""))
+    }
+
     fn down(&self) -> Result<Output, String> {
         let _ = self.act("down".into());
         self.world().seen.clear();
@@ -237,14 +255,40 @@ impl Engine for Fake {
         Ok(self.world().login.apply(&rotate, input))
     }
 
-    fn exec(&self, container: &str, command: &[&str], _: &[u8]) -> Result<Output, String> {
+    fn exec(&self, container: &str, command: &[&str], input: &[u8]) -> Result<Output, String> {
         // What only asks is not in the log.
-        if let ["cat", _] = command {
-            return Ok(output(0, CA, ""));
+        let mut w = self.world();
+        match command {
+            ["cat", _] => return Ok(output(0, CA, "")),
+            ["test", "-e", path] => {
+                let there = match *path {
+                    "/state/last" => w.backup,
+                    "/backup/restic/config" => w.backups,
+                    other => panic!("{other} is not a file the fake knows"),
+                };
+                return Ok(output(i32::from(!there), "", ""));
+            }
+            ["sh", "/zerg/backup.sh", "health"] => {
+                return Ok(match &w.trouble {
+                    Some(why) => output(1, why, ""),
+                    None => output(0, "", ""),
+                })
+            }
+            ["restic", "key", "list", "--json"] => {
+                let keys: Vec<Value> = w
+                    .keys
+                    .iter()
+                    .map(|(id, user)| json!({"id": id, "userName": user, "hostName": "x"}))
+                    .collect();
+                return Ok(output(0, &json!(keys).to_string(), ""));
+            }
+            _ => {}
         }
+        drop(w);
         if let Err(broken) = self.act(format!("exec {container} {}", command.join(" "))) {
             return Ok(broken);
         }
+        w = self.world();
         Ok(match command {
             ["lair", "setup-link", member] => output(
                 0,
@@ -252,6 +296,28 @@ impl Engine for Fake {
                 "",
             ),
             [.., "/zerg/zerg.php", "token"] => output(0, "{\"token\": \"an-id:a-secret\"}\n", ""),
+            ["sh", "/zerg/backup.sh", what, "locked"] => {
+                if !w.backups && w.backup && *what == "now" {
+                    return Ok(output(1, "", "the backups are gone"));
+                }
+                if !w.backups {
+                    w.keys = vec![("key-0".into(), "root".into())];
+                }
+                w.backups = true;
+                w.backup = true;
+                w.trouble = None;
+                output(0, "backed up\n", "")
+            }
+            ["restic", "key", "add", ..] => {
+                assert!(!input.is_empty());
+                let id = format!("key-{}", w.keys.len());
+                w.keys.push((id, "recovery".into()));
+                output(0, "", "")
+            }
+            ["restic", "key", "remove", id] => {
+                w.keys.retain(|(k, _)| k != id);
+                output(0, "", "")
+            }
             _ => output(0, "", ""),
         })
     }
@@ -287,6 +353,9 @@ impl Engine for Rc<Fake> {
     }
     fn up(&self, containers: &[&str]) -> Result<Output, String> {
         (**self).up(containers)
+    }
+    fn restart(&self, container: &str) -> Result<Output, String> {
+        (**self).restart(container)
     }
     fn down(&self) -> Result<Output, String> {
         (**self).down()

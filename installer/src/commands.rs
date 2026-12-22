@@ -7,11 +7,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, IsTerminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::answers::{self, Answers, Asking};
 use crate::apply::{pick_network, Apply, TELL};
+use crate::backup::{self, Restore};
 use crate::blueprint::Blueprint;
 use crate::browser::Browser;
 use crate::engine::{Docker, Engine};
@@ -74,6 +75,80 @@ fn open(dir: &Path) -> Result<Install, String> {
     })
 }
 
+// ----------------------------------------------------------- passphrase
+
+/// Where a recovery passphrase comes from.
+pub enum Passphrase {
+    /// Asked for on the terminal.
+    Ask,
+    /// The first line of a file.
+    File(PathBuf),
+}
+
+impl From<Option<PathBuf>> for Passphrase {
+    fn from(file: Option<PathBuf>) -> Passphrase {
+        file.map_or(Passphrase::Ask, Passphrase::File)
+    }
+}
+
+impl Passphrase {
+    /// One that was chosen before: asked once.
+    fn known(&self) -> Result<String, String> {
+        match self {
+            Passphrase::Ask => prompt("Recovery passphrase: "),
+            Passphrase::File(_) => self.file(),
+        }
+    }
+
+    /// A new one: asked twice, and long enough.
+    fn chosen(&self) -> Result<String, String> {
+        if let Passphrase::File(_) = self {
+            return backup::passphrase(&self.file()?)
+                .map_err(|e| format!("the recovery passphrase: {e}"));
+        }
+        say(
+            "\nThe backups are encrypted. Choose a recovery passphrase, of 12 characters or\n\
+             more: with it and the backups, this install can be made again when the machine\n\
+             is lost. It is kept nowhere on this machine. Write it down, and keep it\n\
+             somewhere else.",
+        );
+        loop {
+            let typed = match backup::passphrase(&prompt("Recovery passphrase: ")?) {
+                Ok(p) => p,
+                Err(e) => {
+                    say(&format!("  {e}"));
+                    continue;
+                }
+            };
+            if prompt("The same again: ")?.trim() == typed {
+                return Ok(typed);
+            }
+            say("  the two are not the same");
+        }
+    }
+
+    fn file(&self) -> Result<String, String> {
+        let Passphrase::File(path) = self else {
+            unreachable!("asked for on the terminal")
+        };
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(text.lines().next().unwrap_or_default().trim().to_string())
+    }
+}
+
+/// Asks on the terminal, without showing what is typed.
+#[cfg(unix)]
+fn prompt(question: &str) -> Result<String, String> {
+    rpassword::prompt_password(question).map_err(|_| {
+        "there is no terminal to ask for the recovery passphrase on: name a file that holds it with --recovery-passphrase-file".into()
+    })
+}
+
+#[cfg(not(unix))]
+fn prompt(_: &str) -> Result<String, String> {
+    unix_only().map(|()| String::new())
+}
+
 // ---------------------------------------------------------------- setup
 
 /// The ports of the machine that the install holds itself.
@@ -106,7 +181,7 @@ fn look(answers: &Answers, engine: Option<&Docker>, egress: &[String]) -> Facts 
     facts
 }
 
-pub fn setup(dir: &Path) -> Result<u8, String> {
+pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     let before = install::answers(dir)?;
     let known = before.is_some();
     let before = before.unwrap_or_default();
@@ -165,7 +240,7 @@ pub fn setup(dir: &Path) -> Result<u8, String> {
     )
     .map_err(|e| format!("setup: {e}"))?;
     match now {
-        true => apply(dir),
+        true => apply(dir, passphrase),
         false => {
             say("Nothing is installed yet: `zerg apply` does it, from this directory.");
             Ok(0)
@@ -175,7 +250,7 @@ pub fn setup(dir: &Path) -> Result<u8, String> {
 
 // ---------------------------------------------------------------- apply
 
-pub fn apply(dir: &Path) -> Result<u8, String> {
+pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     let install = open(dir)?;
     let answers = install.answers()?;
     let outside = Outside::real(install.dir());
@@ -198,6 +273,10 @@ pub fn apply(dir: &Path) -> Result<u8, String> {
     outside.only_one(&install, &answers)?;
 
     let mut state = install.state()?;
+    let passphrase = match state.opens(&answers.backup_dir) {
+        true => None,
+        false => Some(passphrase.chosen()?),
+    };
     let network = match state.network {
         Some(n) => n,
         None => {
@@ -208,7 +287,7 @@ pub fn apply(dir: &Path) -> Result<u8, String> {
         }
     };
     let blueprint = Blueprint::new(&Manifest::base(), &answers, network)?;
-    outside.bring_up(&install, &blueprint, state)?;
+    outside.bring_up(&install, &blueprint, state, passphrase)?;
     Ok(0)
 }
 
@@ -268,6 +347,7 @@ impl Outside {
         install: &Install,
         blueprint: &Blueprint,
         state: State,
+        passphrase: Option<String>,
     ) -> Result<(), String> {
         let engine = &*(self.engine)(&blueprint.answers.project);
         let say = &self.say;
@@ -323,6 +403,21 @@ impl Outside {
             link = apply.bring_up(&refused)?.or(link);
         }
 
+        // A passphrase was asked for because these backups are new, or in
+        // another directory than those before.
+        let backups = &blueprint.backup;
+        if passphrase.is_some() && !backup::begun(engine, backups)? {
+            say("Taking the first backup");
+            backup::begin(engine, &apply.secrets, backups)?;
+        } else if !backup::taken(engine, backups)? {
+            say("Taking a backup");
+            backup::now(engine, &apply.secrets, backups)?;
+        }
+        if let Some(p) = passphrase {
+            backup::set_passphrase(engine, backups, &p)?;
+            apply.state.recovery = Some(blueprint.answers.backup_dir.clone());
+            install.keep_state(&apply.state)?;
+        }
         let wrong = wrong(&look.all(&apply.secrets));
         if !wrong.is_empty() {
             return Err(format!("not everything works:\n{wrong}"));
@@ -451,6 +546,17 @@ struct Applied {
     secrets: Secrets,
 }
 
+impl Applied {
+    /// Has the backups open with this recovery passphrase.
+    fn opens_with(&self, passphrase: &str) -> Result<(), String> {
+        backup::set_passphrase(&self.engine, &self.blueprint.backup, passphrase)?;
+        self.install.keep_state(&State {
+            recovery: Some(self.blueprint.answers.backup_dir.clone()),
+            ..self.install.state()?
+        })
+    }
+}
+
 /// What was applied last.
 fn current(install: &Install) -> Result<Blueprint, String> {
     install.applied(Which::Current)?.ok_or_else(|| {
@@ -513,6 +619,32 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
     Ok(FAILED)
 }
 
+pub fn backup(dir: &Path, new: bool, passphrase: &Passphrase) -> Result<u8, String> {
+    let i = applied(dir)?;
+    let container = &i.blueprint.backup;
+    let passphrase = match new {
+        true => Some(passphrase.chosen()?),
+        false => None,
+    };
+    say(&format!("Backing up to {}", i.blueprint.answers.backup_dir));
+    match passphrase {
+        None => backup::now(&i.engine, &i.secrets, container)?,
+        Some(p) => {
+            backup::begin(&i.engine, &i.secrets, container)?;
+            i.opens_with(&p)?;
+        }
+    }
+    say("Backed up.");
+    Ok(0)
+}
+
+pub fn passphrase(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
+    let i = applied(dir)?;
+    i.opens_with(&passphrase.chosen()?)?;
+    say("Every backup now opens with this passphrase, and with none before it.");
+    Ok(0)
+}
+
 pub fn admin_link(dir: &Path) -> Result<u8, String> {
     let i = applied(dir)?;
     let mut state = i.install.state()?;
@@ -529,6 +661,50 @@ pub fn admin_link(dir: &Path) -> Result<u8, String> {
     Ok(0)
 }
 
+/// What `zerg restore` was told.
+pub struct RestoreArgs {
+    pub from: PathBuf,
+    pub list: bool,
+    pub snapshot: String,
+    pub dir: PathBuf,
+    pub data_dir: Option<String>,
+    pub backup_dir: Option<String>,
+    pub project: Option<String>,
+    pub image: Option<String>,
+}
+
+pub fn restore(args: RestoreArgs, passphrase: &Passphrase) -> Result<u8, String> {
+    unix_only()?;
+    if args.project.is_some() && args.backup_dir.is_none() {
+        return Err(
+            "with --project, name another directory for its backups with --backup-dir: two installs cannot keep them in one".into(),
+        );
+    }
+    let restore = Restore {
+        from: args.from,
+        snapshot: args.snapshot,
+        dir: args.dir,
+        data_dir: args.data_dir,
+        backup_dir: args.backup_dir,
+        project: args.project,
+        image: args.image,
+    };
+    let passphrase = passphrase.known()?;
+    if args.list {
+        print!("{}", restore.list(&passphrase)?);
+        return Ok(0);
+    }
+    restore.restore(&passphrase, &say)?;
+    say(&format!(
+        "Restored. Nothing runs yet. In {}:\n\
+         \x20 zerg apply     brings it up as it was\n\
+         \x20 zerg setup     first, if this machine needs other answers: ports, directories\n\
+         \x20 zerg verify    says whether everything works",
+        restore.dir.display()
+    ));
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +713,8 @@ mod tests {
     use crate::files::Scratch;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    const PHRASE: &str = "correct horse battery";
 
     /// A machine with one install on it, or none yet.
     struct Machine {
@@ -589,24 +767,29 @@ mod tests {
         }
 
         /// `zerg apply`, from where the machine was looked at.
-        fn apply(&self) -> Result<(), String> {
+        fn apply(&self, passphrase: Option<&str>) -> Result<(), String> {
             let install = self.install();
-            let answers = self.dir.join(install::ANSWERS);
-            files::write(&answers, &self.answers.to_yaml(), Mode::Private).unwrap();
+            install.keep_answers(&self.answers).unwrap();
             let outside = self.outside();
             outside.only_one(&install, &self.answers)?;
-            outside.bring_up(&install, &blueprint(&self.answers), install.state()?)
+            outside.bring_up(
+                &install,
+                &blueprint(&self.answers),
+                install.state()?,
+                passphrase.map(str::to_string),
+            )
         }
 
         fn said(&self) -> String {
             std::mem::take(&mut *self.said.borrow_mut())
         }
+
     }
 
     #[test]
     fn the_link_is_shown_once_to_who_ran_it() {
         let m = Machine::new("link");
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         let said = m.said();
         assert!(
             said.contains("https://login/login/setup#token=lst_1"),
@@ -623,7 +806,7 @@ mod tests {
         );
         assert!(!m.dir.join(LINK_FILE).exists());
 
-        m.apply().unwrap();
+        m.apply(None).unwrap();
         let said = m.said();
         assert!(!said.contains("#token="), "{said}");
         assert!(said.contains("as it was set up before"), "{said}");
@@ -633,7 +816,7 @@ mod tests {
     fn a_link_no_one_would_see_goes_to_a_file() {
         let mut m = Machine::new("file");
         m.seen = false;
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         let said = m.said();
         assert!(!said.contains("#token="), "{said}");
         assert!(said.contains(LINK_FILE), "{said}");
@@ -653,26 +836,69 @@ mod tests {
         let wiki = "https://wiki.zerg.internal".to_string();
         let broken = (wiki, page(502, None, ""));
         m.engine.world().pages.extend([broken]);
-        let e = m.apply().unwrap_err();
+        let e = m.apply(Some(PHRASE)).unwrap_err();
         assert!(e.contains("https://wiki.zerg.internal answers"), "{e}");
         assert!(!e.contains("#token=") && !m.said().contains("#token="));
         // It is not said to have come up.
         assert_eq!(m.install().applied(Which::Good).unwrap(), None);
 
         m.engine.world().pages.clear();
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         // The login makes another one for the same person.
         assert!(m.said().contains("#token=mem_1"));
     }
 
     #[test]
+    fn the_first_run_takes_a_backup_the_passphrase_opens() {
+        let m = Machine::new("backup");
+        m.apply(Some(PHRASE)).unwrap();
+        let log = m.engine.log();
+        let backups = |log: &[String]| log.iter().filter(|l| l.contains("backup.sh")).count();
+        assert_eq!(backups(&log), 1);
+        assert!(!log.iter().any(|l| l.contains(PHRASE)), "it is no argument");
+        assert!(m.install().state().unwrap().opens(&m.answers.backup_dir));
+        for path in files::walk(&m.dir) {
+            let text = fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&text).contains(PHRASE),
+                "{} has the passphrase",
+                path.display()
+            );
+        }
+        m.apply(None).unwrap();
+        assert_eq!(backups(&m.engine.log()), 0);
+    }
+
+    #[test]
+    fn backups_begin_again_in_another_directory() {
+        let mut m = Machine::new("other-disk");
+        m.apply(Some(PHRASE)).unwrap();
+        // The disk they were on is lost, and another takes its place.
+        m.answers.backup_dir = m.dir.join("other-disk").to_string_lossy().into_owned();
+        assert!(!m.install().state().unwrap().opens(&m.answers.backup_dir));
+        {
+            let mut w = m.engine.world();
+            w.backups = false;
+            w.keys.clear();
+            w.trouble = Some("the backups are gone".into());
+            // Its container runs, and says that something is wrong.
+            w.seen.get_mut("restic").unwrap().health = "unhealthy".into();
+            let sick = w.seen["restic"].clone();
+            w.sick.insert("restic".into(), sick);
+        }
+        m.apply(Some("another one altogether")).unwrap();
+        assert!(m.install().state().unwrap().opens(&m.answers.backup_dir));
+        assert_eq!(m.engine.world().keys.len(), 2);
+    }
+
+    #[test]
     fn a_secret_the_login_does_not_take_is_mended() {
         let m = Machine::new("mend");
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         let name = crate::secrets::client_secret("metrics");
         fs::write(m.dir.join("secrets").join(name), "of another day").unwrap();
         m.engine.log();
-        m.apply().unwrap();
+        m.apply(None).unwrap();
         let log = m.engine.log();
         assert!(log.contains(&"task lair-apply --rotate metrics".to_string()));
         let there = m.engine.world().login.clients["metrics"].secret.clone();
@@ -683,11 +909,11 @@ mod tests {
     #[test]
     fn data_that_was_not_moved_is_not_left_behind() {
         let mut m = Machine::new("moved");
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         let before = m.answers.data_dir.clone();
         m.answers.data_dir = m.dir.join("elsewhere").to_string_lossy().into_owned();
         m.engine.log();
-        let e = m.apply().unwrap_err();
+        let e = m.apply(None).unwrap_err();
         assert!(
             e.contains(&before) && e.contains("docker compose down"),
             "{e}"
@@ -697,13 +923,13 @@ mod tests {
         // Stopped, and moved, it goes on.
         m.engine.world().seen.clear();
         files::make_private_dir(&m.dir.join("elsewhere")).unwrap();
-        m.apply().unwrap();
+        m.apply(None).unwrap();
     }
 
     #[test]
     fn one_under_a_new_name_does_not_run_beside_itself() {
         let mut m = Machine::new("renamed");
-        m.apply().unwrap();
+        m.apply(Some(PHRASE)).unwrap();
         m.answers.project = "other".into();
         m.engine.log();
         let install = m.install();
@@ -728,8 +954,20 @@ mod tests {
         // Containers of a directory that is gone are this one's, moved.
         m.outside().only_one(&m.install(), &m.answers).unwrap();
         fs::write(other.join(install::ANSWERS), "x").unwrap();
-        let e = m.apply().unwrap_err();
+        let e = m.apply(Some(PHRASE)).unwrap_err();
         assert!(e.contains("runs from") && e.contains("project"), "{e}");
         assert_eq!(m.engine.log(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_passphrase_from_a_file_is_its_first_line() {
+        let m = Machine::new("phrase");
+        let file = m.dir.join("phrase");
+        fs::write(&file, format!("  {PHRASE}\r\nnot this\n")).unwrap();
+        let p = Passphrase::from(Some(file.clone()));
+        assert_eq!(p.chosen().as_deref(), Ok(PHRASE));
+        assert_eq!(p.known().as_deref(), Ok(PHRASE));
+        fs::write(&file, "short\n").unwrap();
+        assert!(p.chosen().unwrap_err().contains("12 characters"));
     }
 }

@@ -58,8 +58,9 @@ zerg setup
 
 It looks at the machine, asks its questions, and shows what it would do and
 what stands in the way. If you agree, it installs: it fetches the images,
-starts everything in order, sets up the login, and looks at every page
-before it says that it is done. The first time takes some ten minutes.
+starts everything in order, sets up the login, looks at every page, and takes
+a first backup before it says that it is done. The first time takes some ten
+minutes.
 
 What it asks:
 
@@ -70,7 +71,10 @@ What it asks:
 - which model provider the gateway uses, if any, and whether you want online
   Office editing;
 - the login's image;
-- another port, if a program on the machine already uses 80 or 443.
+- another port, if a program on the machine already uses 80 or 443;
+- a **recovery passphrase** for the backups. It is kept nowhere on the
+  machine. Write it down, and keep it away from the machine: it is the only
+  way to the backups when the machine is gone.
 
 When it is done it tells you the three things only you can do:
 
@@ -123,7 +127,8 @@ wiki's settings too.
 
 Run `zerg setup` again: it offers what you answered before. Or edit
 `answers.yaml` and run `zerg apply`. A new version of `zerg` brings new
-versions of the services: run its `zerg apply`.
+versions of the services: run its `zerg apply`. It takes a backup before it
+starts other versions than those that ran.
 
 `answers.yaml` holds what setup asked, and may also hold:
 
@@ -133,6 +138,71 @@ versions of the services: run its `zerg apply`.
 | `search: true` | runs Meilisearch, for services of your own |
 | `images: {<container>: <image>}` | takes an image from elsewhere, as from a registry of your own |
 | `project: <name>` | the name of the install in Docker, `zerg`; another one lets a second install stand on the machine |
+
+## Backups
+
+Once a day everything the install is made of is written, as one, to the
+backup directory: the services' files, a dump of every database, the login's
+master key, and the install's own directory with its secrets. It is encrypted
+as a whole. What the login's database holds is sealed with its master key, so
+the two are always from the same moment. Kept are the last 7 days, 4 weeks
+and 6 months.
+
+Not in it: measurements (dashboards are), sessions (people sign in again),
+the search index, and copies of documents that are open.
+
+- `zerg backup` takes one now.
+- `zerg verify` says if the last is more than a day old, and why.
+- `zerg passphrase` sets another recovery passphrase. The one before stops
+  working, for the old backups too.
+- When the backup disk was not connected, `zerg verify` says that the backups
+  are gone. Connect it and run `zerg backup`, which finds them again.
+- When it was lost for good, and an empty one is in its place,
+  `zerg backup --new` begins again. Without that nothing is written: a disk
+  that is only not connected must not be taken for an empty one.
+- To keep them somewhere else, run `zerg setup` and answer with another
+  directory. It asks for a passphrase and begins again there; the backups
+  before stay where they are, and open with theirs.
+
+Copy the backup directory elsewhere as often as you can: it can be read only
+with the passphrase, or with the install's own key.
+
+## Restoring
+
+On a new machine, with Docker, `zerg`, the login's image and the backup
+directory, in a new directory:
+
+```
+zerg restore --from /path/to/backups
+zerg setup
+zerg verify
+```
+
+- `restore` asks for the recovery passphrase, and writes the install's
+  directory and its data. It starts nothing, and touches nothing that is
+  there: the data directory must be empty. `--list` shows which backups there
+  are, and `--snapshot ID` takes another than the last. `--data-dir` puts the
+  data elsewhere than it was, and `--image` takes restic from a registry of
+  your own.
+- `setup` offers the old answers. Change what is different here, and let it
+  install. It fills the databases, starts everything, and checks it. The
+  accounts, passwords and certificates are the old ones, so nobody has to do
+  anything anew; people sign in again.
+- Point the DNS records at the new machine, if its address is another. Do
+  not let the old one come up again: both would write to the same backups.
+
+To try a backup while the install it is from goes on, give the trial a name,
+a data directory and a backup directory of its own; `setup` then asks for
+free ports:
+
+```
+zerg restore --from /path/to/backups --dir trial --project zerg-trial \
+  --data-dir /srv/zerg-trial --backup-dir /srv/zerg-trial-backup
+cd trial && zerg setup
+```
+
+To be rid of the trial, `docker compose down` in its directory, and remove
+the three directories.
 
 ## When nobody can sign in
 
@@ -157,8 +227,8 @@ versions of the services: run its `zerg apply`.
 
 `zerg` ends with 0 when it is done, 1 when something failed or a check does
 not pass, 2 when the command line is wrong, and 4 when something on the
-machine or in the answers stands in the way and nothing was changed.
-`zerg apply` asks nothing, so a script can run it.
+machine or in the answers stands in the way and nothing was changed. For a
+script, `zerg apply --recovery-passphrase-file FILE` asks nothing.
 
 ## Planning away from the machine
 

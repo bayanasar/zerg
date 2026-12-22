@@ -67,6 +67,11 @@ pub struct Service {
     pub when: Option<When>,
     #[serde(default)]
     pub note: Option<String>,
+    /// What is left out of its data in a backup: paths under its data
+    /// directory that it makes again by itself, or whose copy, taken while
+    /// it runs, would not be whole.
+    #[serde(default)]
+    pub not_backed_up: Vec<String>,
     pub containers: Vec<Container>,
 }
 
@@ -190,6 +195,9 @@ pub enum Role {
     ForwardAuth,
     /// PostgreSQL; the renderer writes its `databases.sh`.
     Database,
+    /// It takes the backups; the renderer writes the list of what is left
+    /// out of them.
+    Backup,
 }
 
 impl Role {
@@ -198,6 +206,7 @@ impl Role {
         match self {
             Role::Entry => &["Caddyfile", "index.html"],
             Role::Database => &["databases.sh"],
+            Role::Backup => &["not-backed-up"],
             Role::Login | Role::LoginSetup | Role::ForwardAuth => &[],
         }
     }
@@ -241,6 +250,8 @@ pub struct Mount {
 pub enum Root {
     Data,
     Backup,
+    /// The directory of the install itself: its answers and its secrets.
+    Install,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -416,6 +427,15 @@ impl Service {
         }
     }
 
+    /// Its own data directories, as its containers mount them.
+    fn data(&self) -> impl Iterator<Item = &str> {
+        self.containers
+            .iter()
+            .flat_map(|c| &c.mounts)
+            .filter(|m| m.service.is_none())
+            .filter_map(|m| m.data.as_deref())
+    }
+
     /// Whether it keeps data of its own under `<data_dir>/<name>`.
     pub fn keeps_data(&self) -> bool {
         self.containers.iter().any(|c| {
@@ -552,6 +572,15 @@ impl Manifest {
             if s.containers.is_empty() {
                 e.push(format!("service {} has no containers", s.name));
             }
+            for path in &s.not_backed_up {
+                let kept = s.data().any(|d| under(path, d));
+                if !path.split('/').all(file_name) || !kept {
+                    e.push(format!(
+                        "service {}: not_backed_up {path:?} is not in its data",
+                        s.name
+                    ));
+                }
+            }
         }
         let mut containers = BTreeMap::new();
         for (s, c) in self.containers() {
@@ -589,9 +618,9 @@ impl Manifest {
             }
         }
 
-        // Roles: one entry, one login and the task that sets it up, and the
-        // others when something needs them.
-        for role in [Role::Entry, Role::Login, Role::LoginSetup] {
+        // Roles: one entry, one login and the task that sets it up, one
+        // backup, and the others when something needs them.
+        for role in [Role::Entry, Role::Login, Role::LoginSetup, Role::Backup] {
             let n = self
                 .containers()
                 .filter(|(_, c)| c.role == Some(role))
@@ -815,6 +844,12 @@ impl Manifest {
                         e.push(at(format!("file {f} is not one of its files")));
                     }
                 }
+                // The secrets of every service are in it.
+                if m.root == Some(Root::Install) && !(m.read_only && c.role == Some(Role::Backup)) {
+                    e.push(at(
+                        "only the backup mounts the install, and only to read it".into(),
+                    ));
+                }
                 if let Some(o) = &m.owner {
                     let ok = m.data.is_some()
                         && o.split_once(':').is_some_and(|(u, g)| {
@@ -930,7 +965,7 @@ impl Manifest {
                 }
                 if self.login_key_file().is_none() {
                     e.push(at(format!(
-                        "{LOGIN_KEY_FILE} must be in one of its data directories"
+                        "{LOGIN_KEY_FILE} must be in one of its data directories, and in the backup"
                     )));
                 }
             }
@@ -999,17 +1034,18 @@ impl Manifest {
 
 impl Manifest {
     /// The login's master key: the file its settings name, if that is in a
-    /// data directory of its own, where it is kept.
+    /// data directory of its own, where it is kept and backed up.
     pub fn login_key_file(&self) -> Option<&str> {
-        let (_, c) = self.with_role(Role::Login)?;
+        let (s, c) = self.with_role(Role::Login)?;
         let file = c.env.get(LOGIN_KEY_FILE)?;
         c.mounts
             .iter()
-            .filter(|m| m.service.is_none() && m.data.is_some() && !m.read_only)
-            .any(|m| {
-                file.strip_prefix(&m.at)
-                    .is_some_and(|inside| inside.starts_with('/'))
+            .filter(|m| m.service.is_none() && !m.read_only)
+            .filter_map(|m| {
+                let inside = file.strip_prefix(&m.at)?.strip_prefix('/')?;
+                Some(format!("{}/{inside}", m.data.as_ref()?))
             })
+            .any(|kept| !s.not_backed_up.iter().any(|out| under(&kept, out)))
             .then_some(file.as_str())
     }
 
@@ -1112,6 +1148,12 @@ fn env_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with(|c: char| c.is_ascii_digit())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `path` is `dir`, or in it.
+fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn file_name(s: &str) -> bool {
@@ -1356,6 +1398,9 @@ mod tests {
             image(&a, "lair-migrate").as_deref(),
             Some("x.example.com/lair:1")
         );
+        assert!(image(&a, "postgres-dump")
+            .unwrap()
+            .starts_with("docker.io/library/postgres:"));
     }
 
     #[test]
@@ -1388,13 +1433,63 @@ mod tests {
     }
 
     #[test]
-    fn the_master_key_is_kept() {
+    fn the_master_key_is_kept_and_backed_up() {
         assert_eq!(base().login_key_file(), Some("/var/lib/lair/master.key"));
         let key = |m: &mut Manifest, file: &str| {
             c(m, "lair").env.insert(LOGIN_KEY_FILE.into(), file.into());
         };
         fails(|m| key(m, "/run/master.key"), "must be in one of its data");
         fails(|m| key(m, "/var/lib/lair"), "must be in one of its data");
+        for left_out in ["lair", "lair/master.key"] {
+            fails(
+                |m| {
+                    let s = m.services.iter_mut().find(|s| s.name == "login").unwrap();
+                    s.not_backed_up.push(left_out.into());
+                },
+                "and in the backup",
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_backup_leaves_out_is_the_services_own_data() {
+        let leave_out = |path: &'static str| {
+            move |m: &mut Manifest| m.services[0].not_backed_up.push(path.into())
+        };
+        for bad in ["nothing", "caddyfile", "caddy/../ca", "ca/*", "/caddy", ""] {
+            fails(leave_out(bad), "is not in its data");
+        }
+        let mut m = base();
+        leave_out("caddy/caddy/locks")(&mut m);
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn the_backup_alone_reads_the_install() {
+        let mount = || Mount {
+            at: "/install".into(),
+            read_only: true,
+            data: None,
+            file: None,
+            root: Some(Root::Install),
+            owner: None,
+            service: None,
+        };
+        fails(
+            |m| c(m, "grafana").mounts.push(mount()),
+            "only the backup mounts the install",
+        );
+        fails(
+            |m| {
+                let mounts = &mut c(m, "restic").mounts;
+                mounts
+                    .iter_mut()
+                    .find(|x| x.root == Some(Root::Install))
+                    .unwrap()
+                    .read_only = false;
+            },
+            "only the backup mounts the install",
+        );
     }
 
     #[test]
@@ -1576,6 +1671,7 @@ mod tests {
     fn roles_are_in_services_always_kept() {
         for (container, role) in [
             ("lair", "Login"),
+            ("restic", "Backup"),
             ("postgres", "Database"),
             ("caddy", "Entry"),
             ("oauth2-proxy", "ForwardAuth"),
@@ -1606,11 +1702,12 @@ mod tests {
     }
 
     #[test]
-    fn one_entry_and_one_login() {
+    fn one_entry_one_login_and_one_backup() {
         for (container, role) in [
             ("caddy", "Entry"),
             ("lair", "Login"),
             ("lair-apply", "LoginSetup"),
+            ("restic", "Backup"),
         ] {
             fails(|m| c(m, container).role = None, &format!("role {role}"));
         }

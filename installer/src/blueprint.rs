@@ -33,6 +33,8 @@ pub struct Blueprint {
     pub first: BTreeMap<String, Vec<String>>,
     pub then: BTreeMap<String, Vec<String>>,
     pub lair: Lair,
+    /// The container that takes the backups.
+    pub backup: String,
     pub entry: Entry,
     pub routes: Vec<Route>,
 }
@@ -80,6 +82,7 @@ impl Blueprint {
                 .collect()
         };
         let (_, entry) = m.with_role(Role::Entry).expect("a validated manifest");
+        let (_, backup) = m.with_role(Role::Backup).expect("a validated manifest");
         let mut jobs = of(Kind::Job);
         if render::prepares(m, a) {
             jobs.insert(render::PREPARE.into());
@@ -95,6 +98,7 @@ impl Blueprint {
             first: setups(false),
             then: setups(true),
             lair: Lair::new(m, a)?,
+            backup: backup.name.clone(),
             entry: Entry {
                 container: entry.name.clone(),
                 ca: entry.tls.as_ref().map(|t| t.acme_ca_root.clone()),
@@ -174,6 +178,7 @@ mod tests {
           { "key": "wiki", "container": "bookstack", "url": "http://bookstack", "command": ["php"] }
         ]
       },
+      "backup": "restic",
       "entry": { "container": "caddy", "ca": "/ca-certs/root_ca.crt" },
       "routes": [
         {

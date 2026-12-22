@@ -855,13 +855,6 @@ mod tests {
         assert!(names(&a).contains(&"gateway".to_string()));
         assert!(names(&a).contains(&"office".to_string()));
         let p = plan(&linux(), &answers()).unwrap();
-        let backup = p
-            .changes
-            .services
-            .iter()
-            .find(|s| s.name == "backup")
-            .unwrap();
-        assert_eq!(backup.data, None);
         assert!(p
             .changes
             .directories

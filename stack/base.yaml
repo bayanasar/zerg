@@ -63,6 +63,10 @@ services:
   # ----------------------------------------------------------------- entry
   - name: entry
     component: Caddy, step-ca, oauth2-proxy
+    # Certificates are asked for again, and step-ca's record of those it
+    # gave starts anew. Its keys are in the backup: the root is what every
+    # computer was told to trust.
+    not_backed_up: [caddy, ca/db]
     containers:
       - name: caddy
         role: entry
@@ -199,7 +203,8 @@ services:
           LAIR_DATABASE_URL: postgres://lair@postgres:5432/lair
           # What its signing keys and the services' tokens in the database
           # are sealed with. Made by the first `zerg apply`, and never
-          # written over: without it the database opens nothing.
+          # written over: without it the database opens nothing, so the
+          # backup always holds both.
           LAIR_KEY_FILE: /var/lib/lair/master.key
           LAIR_BLOB_DIR: /var/lib/lair/blobs
           LAIR_APP_DIR: /opt/lair/app
@@ -275,6 +280,9 @@ services:
   # -------------------------------------------------------------- database
   - name: database
     component: PostgreSQL
+    # Copied while it runs, its files would not be one whole: the backup
+    # has a dump of each database instead.
+    not_backed_up: [pg]
     containers:
       - name: postgres
         role: database
@@ -292,7 +300,9 @@ services:
         mounts:
           - { data: pg, at: /var/lib/postgresql }
           - { file: databases.sh, at: /zerg/databases.sh }
-        # A database for each container below that asks for one.
+          - { data: dumps, service: backup, at: /dumps, read_only: true }
+        # A database for each container below that asks for one; one that
+        # is new is filled from its dump, if a backup was restored.
         setup: [sh, /zerg/databases.sh]
         health:
           # Over TCP: while first set up, PostgreSQL answers on its socket only.
@@ -301,6 +311,8 @@ services:
   # ----------------------------------------------------------------- cache
   - name: cache
     component: Valkey
+    # Sessions: people sign in once more after a restore.
+    not_backed_up: [valkey]
     containers:
       - name: valkey
         image: docker.io/valkey/valkey
@@ -365,6 +377,9 @@ services:
     note: >-
       BookStack has no official image; this is LinuxServer.io's, which its
       documentation lists. The image's own scripts are GPL-3.0.
+    # MariaDB's files, copied while it runs, would not be one whole: the
+    # backup has a dump instead. The rest is made again.
+    not_backed_up: [mariadb, bookstack/log, bookstack/www/framework, login-theme]
     containers:
       - name: bookstack
         image: lscr.io/linuxserver/bookstack
@@ -592,8 +607,29 @@ services:
         secret_env:
           MARIADB_PASSWORD: wiki-db-password
           MARIADB_ROOT_PASSWORD: wiki-db-root-password
+        files:
+          restore.sh: |
+            # Fills the wiki's database from its dump, if a backup was
+            # restored and it is still empty. A database beside it marks the
+            # work as begun: one that was cut short is done again from the
+            # start, and not taken for whole.
+            set -eu
+            dump=/dumps/mariadb/bookstack.sql
+            [ -e "$dump" ] || exit 0
+            export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"
+            count() { mariadb -uroot -N -B -e "SELECT COUNT(*) FROM information_schema.$1"; }
+            tables=$(count "tables WHERE table_schema = 'bookstack'")
+            begun=$(count "schemata WHERE schema_name = 'zerg_restoring'")
+            if [ "$tables" != 0 ] && [ "$begun" = 0 ]; then exit 0; fi
+            mariadb -uroot -e 'CREATE DATABASE IF NOT EXISTS zerg_restoring; DROP DATABASE IF EXISTS bookstack; CREATE DATABASE bookstack'
+            mariadb -uroot bookstack < "$dump"
+            mariadb -uroot -e 'DROP DATABASE zerg_restoring'
+            echo "bookstack: filled from its dump"
         mounts:
           - { data: mariadb, at: /var/lib/mysql }
+          - { file: restore.sh, at: /zerg/restore.sh }
+          - { data: dumps, service: backup, at: /dumps, read_only: true }
+        setup: [sh, /zerg/restore.sh]
         health:
           test: [healthcheck.sh, --connect, --innodb_initialized]
 
@@ -604,6 +640,8 @@ services:
     note: >-
       AGPL-3.0: each release ships the matching source. 10.0 or later only:
       before 10.0 the community edition stops at 20 open documents.
+    # Copies of documents while they are open; the apps keep the documents.
+    not_backed_up: [lib, log]
     containers:
       - name: onlyoffice
         image: docker.io/onlyoffice/documentserver
@@ -662,6 +700,8 @@ services:
     note: >-
       The community edition only (getmeili/meilisearch, MIT); never the
       -enterprise image, which needs a commercial licence in production.
+    # An index, made again from what it indexes.
+    not_backed_up: [meili]
     containers:
       - name: meilisearch
         image: docker.io/getmeili/meilisearch
@@ -685,6 +725,9 @@ services:
   # --------------------------------------------------------------- metrics
   - name: metrics
     component: VictoriaMetrics, Grafana
+    # Measurements, copied while they are written, would not be one whole.
+    # Dashboards are in Grafana's database, which is.
+    not_backed_up: [victoria]
     containers:
       - name: victoriametrics
         image: docker.io/victoriametrics/victoria-metrics
@@ -775,34 +818,209 @@ services:
         depends_on: [postgres, victoriametrics]
 
   # ---------------------------------------------------------------- backup
+  # Once a day, everything an install is made of, as one: the services'
+  # data, a dump of each database, the login's master key and the install's
+  # own directory with its secrets. restic encrypts it. The install's key
+  # opens it, and so does the recovery passphrase chosen at setup, which is
+  # kept nowhere on this machine: with it alone, `zerg restore` makes the
+  # install again on another.
   - name: backup
     component: restic
+    # Dumps are; what says whether this install has a backup is not.
+    not_backed_up: [state]
     containers:
-      # Once a day, every service's data directory into a restic
-      # repository in the backup directory.
       - name: restic
+        role: backup
         image: docker.io/restic/restic
         tag: "0.20.0"
         digest: null
         licence: BSD-2-Clause
         memory: 2g
-        entrypoint: [sh, -c]
-        command:
-          - |
-            set -eu
-            restic cat config >/dev/null 2>&1 || restic init
-            while :; do
-              restic backup --host zerg /data || echo "backup failed" >&2
-              restic forget --host zerg --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune || echo "forget failed" >&2
-              sleep 86400
-            done
+        entrypoint: [sh, /zerg/backup.sh]
+        command: [daily]
         env:
           RESTIC_REPOSITORY: /backup/restic
         secret_env:
           RESTIC_PASSWORD: restic-password
+        files:
+          backup.sh: |
+            # daily        a backup whenever the last is a day old; never ends
+            # now          a backup now
+            # now locked   the same, for a caller that holds the install's lock
+            # new locked   the same, where no backup is yet or any more
+            # health       whether the backups are as they should be
+            set -eu
+            umask 077
+            state=/state
+            databases="postgres mariadb"
+            gone="the backups are gone from the backup directory: connect its disk and run 'zerg backup', or if it is lost for good, begin again with 'zerg backup --new'"
+            wrong() { echo "$*" >&2; echo "$*" > "$state/wrong"; exit 1; }
+            # Whether the last backup is at least so many seconds old.
+            old() { [ ! -e "$state/last" ] || [ $(($(date +%s) - $(cat "$state/last"))) -ge "$1" ]; }
+
+            # The repository, made the first time. Where one was and none is
+            # now, its disk is missing: a new one in its place would fill
+            # this machine's own disk, and hold no older backup.
+            repository() {
+              if [ -e /backup/restic/config ]; then
+                restic cat config > /dev/null 2> "$state/why" ||
+                  wrong "the backups in the backup directory do not open with this install's key; if they are another install's, choose another directory: $(tail -n 1 "$state/why")"
+              elif [ -e "$state/made" ]; then
+                wrong "$gone"
+              else
+                restic init > /dev/null 2> "$state/why" ||
+                  wrong "no backup can be kept in the backup directory: $(tail -n 1 "$state/why")"
+              fi
+              touch "$state/made"
+            }
+
+            # Every database, written out by a container beside it.
+            dump() {
+              for d in $databases; do
+                rm -f "/dumps/$d/done" "/dumps/$d/wrong"
+                touch "/dumps/$d/ask" || wrong "nothing dumps the databases of $d"
+              done
+              for d in $databases; do
+                waited=0
+                while [ -e "/dumps/$d/ask" ] || [ ! -e "/dumps/$d/done" ]; do
+                  [ ! -e "/dumps/$d/wrong" ] || wrong "the databases of $d could not be dumped"
+                  # What takes long is the dump; it is begun at once.
+                  [ ! -e "/dumps/$d/ask" ] || [ "$waited" -lt 60 ] || wrong "nothing dumps the databases of $d"
+                  waited=$((waited + 1))
+                  sleep 1
+                done
+              done
+            }
+
+            backup() {
+              repository
+              # Whatever holds a lock was cut short: the install's own lock
+              # lets one backup run at a time.
+              restic unlock --remove-all > /dev/null 2>&1 || true
+              dump
+              status=0
+              restic backup --quiet --host zerg --exclude-file /zerg/not-backed-up /data /install \
+                > /dev/null 2> "$state/why" || status=$?
+              # The dumps are in it now, and nowhere else in the clear.
+              rm -f /dumps/*/*.sql
+              case $status in
+                0) ;;
+                # Some file changed or went while it was read.
+                3) echo "some files could not be read: $(head -n 1 "$state/why")" >&2 ;;
+                *) wrong "the backup failed: $(tail -n 1 "$state/why")" ;;
+              esac
+              restic forget --quiet --host zerg --group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune \
+                > /dev/null 2> "$state/why" ||
+                wrong "old backups could not be removed: $(tail -n 1 "$state/why")"
+              date +%s > "$state/last"
+              rm -f "$state/wrong"
+              echo "backed up"
+            }
+
+            # The install's lock keeps its secrets, and with them what the
+            # login has in its database, from changing halfway through.
+            lock() {
+              exec 9< /install/.lock
+              timeout 3600 flock 9 || wrong "the install was being changed for an hour"
+            }
+
+            case "$1 ${2-}" in
+              "daily ")
+                trap 'exit 0' TERM INT
+                while :; do
+                  if old 86400; then sh "$0" due || echo "trying again in an hour" >&2; fi
+                  if [ -e "$state/wrong" ]; then sleep 3600 & else sleep 300 & fi
+                  wait $!
+                done ;;
+              # One may have been taken while this one waited for the lock.
+              "due ") lock; if old 86400; then backup; fi ;;
+              "now ") lock; backup ;;
+              "now locked") backup ;;
+              "new locked") rm -f "$state/made"; backup ;;
+              "health ")
+                if [ -e "$state/made" ] && [ ! -e /backup/restic/config ]; then echo "$gone"; exit 1; fi
+                if [ -e "$state/wrong" ]; then cat "$state/wrong"; exit 1; fi
+                if [ -e "$state/last" ] && old 93600; then
+                  echo "there was none for more than a day: 'zerg backup' takes one now, and says what is wrong"
+                  exit 1
+                fi ;;
+              *) echo "backup.sh: daily, now, new or health" >&2; exit 2 ;;
+            esac
         mounts:
+          - { file: backup.sh, at: /zerg/backup.sh }
+          - { file: not-backed-up, at: /zerg/not-backed-up }
           - { root: data, at: /data, read_only: true }
+          - { root: install, at: /install, read_only: true }
           - { root: backup, at: /backup }
+          - { data: dumps, at: /dumps }
+          - { data: state, at: /state }
         health:
-          test: [restic, cat, config]
-          start_period: 60s
+          test: [sh, /zerg/backup.sh, health]
+        depends_on: [postgres-dump, mariadb-dump]
+
+      - name: postgres-dump
+        image_of: postgres
+        licence: PostgreSQL
+        memory: 512m
+        env:
+          PGHOST: postgres
+          PGUSER: postgres
+        secret_env:
+          PGPASSWORD: postgres-password
+        files:
+          dump.sh: &dump |
+            # Waits to be asked, then writes each database to a file of its
+            # own under /dumps, whole or not at all.
+            set -u
+            umask 077
+            mkdir -p "/dumps/$1"
+            cd "/dumps/$1"
+            trap 'exit 0' TERM INT
+            case $1 in
+              postgres)
+                names() { psql --no-align --tuples-only --command "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'" postgres; }
+                write() { pg_dump "$1"; } ;;
+              mariadb)
+                names() { echo bookstack; }
+                write() { mariadb-dump --host mariadb --user bookstack --single-transaction --quick --routines --triggers "$1"; } ;;
+            esac
+            all() {
+              list=$(names) || return 1
+              for name in $list; do
+                write "$name" > "$name.part" && mv "$name.part" "$name.sql" || return 1
+              done
+            }
+            while :; do
+              if [ -e ask ]; then
+                # The question last: once it is gone, what is there answers it.
+                rm -f done wrong ./*.part ./*.sql
+                rm -f ask
+                if all; then touch done; else rm -f ./*.part; touch wrong; fi
+              fi
+              sleep 1 & wait $!
+            done
+        entrypoint: [sh, /zerg/dump.sh]
+        command: [postgres]
+        mounts:
+          - { file: dump.sh, at: /zerg/dump.sh }
+          - { data: dumps, at: /dumps }
+        health:
+          test: [pg_isready]
+        depends_on: [postgres]
+
+      - name: mariadb-dump
+        image_of: mariadb
+        licence: GPL-2.0-only
+        memory: 512m
+        secret_env:
+          MYSQL_PWD: wiki-db-password
+        files:
+          dump.sh: *dump
+        entrypoint: [sh, /zerg/dump.sh]
+        command: [mariadb]
+        mounts:
+          - { file: dump.sh, at: /zerg/dump.sh }
+          - { data: dumps, at: /dumps }
+        health:
+          test: [mariadb-admin, --host, mariadb, --user, bookstack, ping]
+        depends_on: [mariadb]

@@ -35,6 +35,9 @@ pub struct State {
     pub network: Option<Subnet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_admin: Option<FirstAdmin>,
+    /// The backup directory whose backups the recovery passphrase opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
 }
 
 impl Default for State {
@@ -43,7 +46,16 @@ impl Default for State {
             version: STATE_VERSION,
             network: None,
             first_admin: None,
+            recovery: None,
         }
+    }
+}
+
+impl State {
+    /// Whether a recovery passphrase was set for the backups in this
+    /// directory.
+    pub fn opens(&self, backup_dir: &str) -> bool {
+        self.recovery.as_deref() == Some(backup_dir)
     }
 }
 
@@ -123,6 +135,10 @@ impl Install {
                 self.dir.display()
             )
         })
+    }
+
+    pub fn keep_answers(&self, a: &Answers) -> Result<(), String> {
+        files::write(&self.dir.join(ANSWERS), &a.to_yaml(), Mode::Private).map(|_| ())
     }
 
     pub fn state(&self) -> Result<State, String> {
@@ -225,6 +241,7 @@ mod tests {
         let i = open(&d);
         assert_eq!(i.state(), Ok(State::default()));
         let state = State {
+            recovery: Some("/mnt/backup".into()),
             first_admin: Some(FirstAdmin {
                 member: "mem_1".into(),
                 link_shown: false,
@@ -243,6 +260,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = dir("modes");
         let i = open(&d);
+        i.keep_answers(&some_answers()).unwrap();
         i.keep_state(&State::default()).unwrap();
         i.keep_good(&blueprint(&some_answers())).unwrap();
         for f in files::walk(&d) {

@@ -50,6 +50,9 @@ pub trait Engine {
     /// and those they wait for. One whose settings did not change is left
     /// as it is.
     fn up(&self, containers: &[&str]) -> Result<Output, String>;
+    /// Starts one container again as it is, its directories as they are on
+    /// the machine now.
+    fn restart(&self, container: &str) -> Result<Output, String>;
     /// Stops and removes the project's containers and networks. The data
     /// directories stay.
     fn down(&self) -> Result<Output, String>;
@@ -198,6 +201,10 @@ impl Engine for Docker {
         }
         args.extend(containers);
         self.compose(&args, b"", UP_LIMIT)
+    }
+
+    fn restart(&self, container: &str) -> Result<Output, String> {
+        self.compose(&["restart", container], b"", STOP_LIMIT)
     }
 
     fn down(&self) -> Result<Output, String> {
