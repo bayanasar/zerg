@@ -238,7 +238,32 @@ struct ComposeService {
     depends_on: BTreeMap<String, Dependency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     healthcheck: Option<Healthcheck>,
+    logging: Logging,
+    mem_limit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_signal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_grace_period: Option<String>,
     restart: &'static str,
+}
+
+/// Where a container's messages go. Docker's default keeps them for ever,
+/// and a busy service fills the disk in time.
+#[derive(Serialize)]
+struct Logging {
+    driver: &'static str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    options: BTreeMap<&'static str, &'static str>,
+}
+
+impl Logging {
+    /// The engine's own store: the last 50 MB of each container.
+    fn kept() -> Logging {
+        Logging {
+            driver: "local",
+            options: BTreeMap::from([("max-size", "10m"), ("max-file", "5")]),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -409,6 +434,10 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
                     start_period: h.start_period.clone(),
                     start_interval: "2s",
                 }),
+                logging: Logging::kept(),
+                mem_limit: c.memory.clone(),
+                stop_signal: c.stop.as_ref().and_then(|s| s.signal.clone()),
+                stop_grace_period: c.stop.as_ref().and_then(|s| s.grace.clone()),
                 restart: match c.kind {
                     Kind::Service => "unless-stopped",
                     Kind::Job => "no",
@@ -444,6 +473,10 @@ pub fn compose(m: &Manifest, a: &Answers) -> Result<String, String> {
                 networks: BTreeMap::new(),
                 depends_on: BTreeMap::new(),
                 healthcheck: None,
+                logging: Logging::kept(),
+                mem_limit: "128m".into(),
+                stop_signal: None,
+                stop_grace_period: None,
                 restart: "no",
             },
         );
@@ -1264,6 +1297,36 @@ mod tests {
         a.entry.bind = "::".into();
         assert!(compose(&manifest(), &a).unwrap().contains("[::]:443:443"));
         assert_eq!(bind_address("0.0.0.0"), "0.0.0.0");
+    }
+
+    /// compose.yaml's services, by name.
+    fn services(compose: &str) -> serde_norway::Mapping {
+        let c: serde_norway::Value = serde_norway::from_str(compose).unwrap();
+        c["services"].as_mapping().unwrap().clone()
+    }
+
+    #[test]
+    fn no_container_takes_the_machine_or_fills_the_disk() {
+        let a = Answers {
+            office: true,
+            model_provider: Provider::Kimi,
+            search: true,
+            ..Answers::default()
+        };
+        for (name, s) in services(&compose(&manifest(), &a).unwrap()) {
+            assert!(s["mem_limit"].is_string(), "{name:?}");
+            assert_eq!(s["logging"]["driver"], "local", "{name:?}");
+            assert_eq!(s["logging"]["options"]["max-size"], "10m", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn databases_have_time_to_stop() {
+        let s = services(&compose(&manifest(), &Answers::default()).unwrap());
+        for db in ["postgres", "mariadb"] {
+            assert_eq!(s[db]["stop_grace_period"], "2m", "{db}");
+        }
+        assert!(s["caddy"].get("stop_grace_period").is_none());
     }
 
     #[test]

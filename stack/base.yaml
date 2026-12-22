@@ -20,6 +20,11 @@
 #   {{realm_via_entry}} the same realm, reached through the entry over TLS,
 #                       for clients that take nothing else
 #
+# `memory` is the most a container may take. It is there so that one
+# service gone wrong is started again by itself, instead of taking the
+# machine and every other service down with it; it is well over what each
+# needs for a small team.
+#
 # Images are the upstream's own (see THIRD-PARTY.md for each licence and
 # what passing an image on asks of us), pinned to an exact tag. `digest`
 # is filled in when the images are mirrored for an offline install.
@@ -66,6 +71,7 @@ services:
         tag: "2.11.9"
         digest: null
         licence: Apache-2.0
+        memory: 512m
         ports: { http: 80, https: 443 }
         publish: [http, https]
         # Certificates come from step-ca over ACME; Caddy trusts its root.
@@ -86,6 +92,7 @@ services:
         tag: "0.31.0"
         digest: null
         licence: Apache-2.0
+        memory: 512m
         ports: { acme: 9000 }
         env:
           DOCKER_STEPCA_INIT_NAME: Zerg
@@ -107,6 +114,7 @@ services:
         tag: v7.15.6-alpine
         digest: null
         licence: MIT
+        memory: 256m
         ports: { http: 4180 }
         env:
           OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
@@ -169,6 +177,7 @@ services:
         tag: "26.8.3"
         digest: null
         licence: Apache-2.0
+        memory: 2g
         ports: { http: 8080, management: 9000 }
         command: [start, --import-realm]
         env:
@@ -208,6 +217,9 @@ services:
         tag: "18.7-alpine"
         digest: null
         licence: PostgreSQL
+        memory: 2g
+        # Time to write out what it holds before it is killed.
+        stop: { grace: 2m }
         ports: { postgres: 5432 }
         secret_env:
           POSTGRES_PASSWORD: postgres-password
@@ -227,6 +239,7 @@ services:
         tag: "9.2.2-alpine"
         digest: null
         licence: BSD-3-Clause
+        memory: 512m
         ports: { valkey: 6379 }
         # Through the image's entrypoint, so it drops root as usual.
         entrypoint: [sh, -c]
@@ -247,6 +260,7 @@ services:
         tag: "1.0.7"
         digest: null
         licence: Apache-2.0
+        memory: 2g
         ports: { s3: 9000, console: 9001 }
         env:
           RUSTFS_VOLUMES: /data
@@ -276,6 +290,7 @@ services:
         tag: v26.12.1-ls306
         digest: null
         licence: MIT
+        memory: 1g
         ports: { http: 80 }
         env:
           APP_URL: "{{url:wiki}}"
@@ -330,6 +345,7 @@ services:
         tag: "2.11.9"
         digest: null
         licence: Apache-2.0
+        memory: 128m
         entrypoint: [sh, -c]
         command:
           - |
@@ -348,6 +364,9 @@ services:
         tag: "11.8.10"
         digest: null
         licence: GPL-2.0-only
+        memory: 2g
+        # Time to write out what it holds before it is killed.
+        stop: { grace: 2m }
         ports: { mysql: 3306 }
         env:
           MARIADB_DATABASE: bookstack
@@ -373,6 +392,7 @@ services:
         tag: "10.0.0"
         digest: null
         licence: AGPL-3.0-only
+        memory: 4g
         ports: { http: 80 }
         env:
           JWT_ENABLED: "true"
@@ -401,6 +421,7 @@ services:
         tag: "2.2.8"
         digest: null
         licence: Apache-2.0
+        memory: 4g
         ports: { console: 8001, http: 8080 }
         egress: true
         mounts:
@@ -425,6 +446,7 @@ services:
         tag: v1.60.2
         digest: null
         licence: MIT
+        memory: 4g
         ports: { http: 7700 }
         command: [/bin/meilisearch, --no-analytics]
         env:
@@ -447,6 +469,7 @@ services:
         tag: v1.158.0
         digest: null
         licence: Apache-2.0
+        memory: 2g
         ports: { http: 8428 }
         command:
           - -storageDataPath=/storage
@@ -462,6 +485,7 @@ services:
         tag: "13.4.0"
         digest: null
         licence: AGPL-3.0-only
+        memory: 1g
         ports: { http: 3000 }
         env:
           GF_SERVER_ROOT_URL: "{{url:metrics}}"
@@ -528,6 +552,7 @@ services:
         tag: "0.20.0"
         digest: null
         licence: BSD-2-Clause
+        memory: 2g
         entrypoint: [sh, -c]
         command:
           - |

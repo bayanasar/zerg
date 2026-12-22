@@ -139,6 +139,11 @@ pub struct Container {
     pub route: Option<Route>,
     #[serde(default)]
     pub health: Option<Health>,
+    /// The most memory it may take, as `512m` or `2g`. Past it the
+    /// container is stopped and started again, not the machine.
+    pub memory: String,
+    #[serde(default)]
+    pub stop: Option<Stop>,
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
@@ -263,6 +268,19 @@ pub enum Login {
     ForwardAuth,
     /// Something else: the login itself, or requests signed by the apps.
     Own,
+}
+
+/// How it is told to stop, when the engine's way (SIGTERM, then killed ten
+/// seconds later) does not suit it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stop {
+    #[serde(default)]
+    pub signal: Option<String>,
+    /// How long it may take before it is killed: a database writes out what
+    /// it holds first.
+    #[serde(default)]
+    pub grace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -603,6 +621,23 @@ impl Manifest {
             }
             if c.licence.trim().is_empty() {
                 e.push(at("no licence".into()));
+            }
+            if !memory(&c.memory) {
+                e.push(at(format!("memory {:?} is not like 512m or 2g", c.memory)));
+            }
+            if let Some(stop) = &c.stop {
+                if stop.signal.as_deref().is_some_and(|s| !signal(s)) {
+                    e.push(at(format!(
+                        "stop signal {:?} is not like SIGINT",
+                        stop.signal
+                    )));
+                }
+                if stop.grace.as_deref().is_some_and(|g| !duration(g)) {
+                    e.push(at(format!(
+                        "stop grace {:?} is not a duration like 10s or 2m",
+                        stop.grace
+                    )));
+                }
             }
 
             // Dependencies.
@@ -947,6 +982,16 @@ fn file_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+fn memory(s: &str) -> bool {
+    let digits = s.trim_end_matches(['m', 'g']);
+    digits.len() + 1 == s.len() && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+fn signal(s: &str) -> bool {
+    s.strip_prefix("SIG")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase()))
+}
+
 fn duration(s: &str) -> bool {
     let digits = s.trim_end_matches(['s', 'm', 'h']);
     !digits.is_empty() && digits.len() + 1 == s.len() && digits.chars().all(|c| c.is_ascii_digit())
@@ -1036,6 +1081,37 @@ mod tests {
     #[test]
     fn reserved_names_are_refused() {
         fails(|m| c(m, "valkey").name = "prepare".into(), "renderer keeps");
+    }
+
+    #[test]
+    fn every_container_has_a_memory_limit() {
+        for bad in ["", "512", "0m", "lots", "1.5g", "512k"] {
+            fails(|m| c(m, "valkey").memory = bad.into(), "is not like 512m");
+        }
+        let without = BASE.replacen("        memory: 512m\n", "", 1);
+        assert_ne!(without, BASE);
+        assert!(Manifest::from_yaml(&without)
+            .unwrap_err()
+            .contains("memory"));
+    }
+
+    #[test]
+    fn a_stop_is_a_signal_and_a_duration() {
+        let stop = |signal: &str, grace: &str| Stop {
+            signal: Some(signal.into()),
+            grace: Some(grace.into()),
+        };
+        fails(
+            |m| c(m, "valkey").stop = Some(stop("INT", "10s")),
+            "is not like SIGINT",
+        );
+        fails(
+            |m| c(m, "valkey").stop = Some(stop("SIGINT", "ten")),
+            "is not a duration",
+        );
+        let mut m = base();
+        c(&mut m, "valkey").stop = Some(stop("SIGINT", "10s"));
+        m.validate().unwrap();
     }
 
     #[test]
