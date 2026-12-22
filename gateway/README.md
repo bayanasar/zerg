@@ -185,7 +185,8 @@ once more. A version older than the tables says so and does not start.
 Without Docker, `cargo build --release -p zerg-gateway` makes the program;
 `zerg-gateway serve` runs it, with the settings below and a PostgreSQL
 database of its own. It does not encrypt its way to the database: keep the two
-on one machine or one internal network. It was tested with PostgreSQL 18.
+on one machine or one internal network. It was tested with
+PostgreSQL 16 and 18.
 
 ## Settings
 
