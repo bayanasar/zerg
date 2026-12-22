@@ -14,7 +14,8 @@ FROM docker.io/library/debian:bookworm-slim
 COPY --from=build /src/target/release/zerg-search /usr/local/bin/zerg-search
 # Without the public certificate authorities it does not start.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-COPY LICENSE search/data/opencc/LICENSE /usr/share/doc/zerg-search/
+COPY LICENSE /usr/share/doc/zerg-search/
+COPY search/data/opencc/LICENSE /usr/share/doc/zerg-search/LICENSE.opencc
 # Any user will do: it writes nothing but short-lived files in /tmp.
 USER 65532:65532
 EXPOSE 7710
