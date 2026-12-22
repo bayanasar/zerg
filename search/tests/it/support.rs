@@ -46,6 +46,9 @@ pub fn http() -> reqwest::Client {
         .unwrap()
 }
 
+/// How long a test waits for what must happen; the machine may be busy.
+const PATIENCE: Duration = Duration::from_secs(300);
+
 /// Asks again until the answer is as wanted.
 pub async fn until<F: Future<Output = Value>>(
     what: &str,
@@ -59,7 +62,7 @@ pub async fn until<F: Future<Output = Value>>(
             return answer;
         }
         assert!(
-            begun.elapsed() < Duration::from_secs(60),
+            begun.elapsed() < PATIENCE,
             "waited in vain until {what}: {answer:#}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -423,6 +426,7 @@ pub struct World {
     pub shelf: Shelf,
     pub url: String,
     http: reqwest::Client,
+    every: Duration,
     hide_after: Duration,
     api: Option<Arc<Api>>,
     following: Option<JoinHandle<()>>,
@@ -435,12 +439,17 @@ impl World {
     }
 
     pub async fn hiding_after(shelf: Shelf, hide_after: Duration) -> World {
+        World::looking_every(Duration::from_millis(100), shelf, hide_after).await
+    }
+
+    pub async fn looking_every(every: Duration, shelf: Shelf, hide_after: Duration) -> World {
         let mut world = World {
             engine: Engine::start().await,
             provider: Provider::start(Signer::elliptic("1")).await,
             shelf,
             url: String::new(),
             http: http(),
+            every,
             hide_after,
             api: None,
             following: None,
@@ -458,12 +467,11 @@ impl World {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}", listener.local_addr().unwrap());
         let index = self.engine.index().await;
-        let every = Duration::from_millis(100);
         let watched = Watched {
             shelf: self.shelf.clone(),
             seen: Mutex::new(None),
         };
-        let source = Followed::new("shelf", Box::new(watched), every);
+        let source = Followed::new("shelf", Box::new(watched), self.every);
         let hide_after = self.hide_after;
         let app = router(api.clone());
         self.api = Some(api.clone());

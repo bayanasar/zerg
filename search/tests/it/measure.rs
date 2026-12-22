@@ -172,6 +172,8 @@ fn found(answer: &Value, list: &str) -> Vec<DocId> {
 }
 
 const GROUPS: usize = 1000;
+/// How often the source is looked at: as often as a wiki, by default.
+const EVERY: Duration = Duration::from_secs(15);
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes long: see README.md"]
@@ -202,7 +204,7 @@ async fn measure_a_large_index() {
     );
 
     let begun = Instant::now();
-    let world = World::start(shelf.clone()).await;
+    let world = World::looking_every(EVERY, shelf.clone(), 20 * EVERY).await;
     let mut said = Instant::now();
     loop {
         let known = world.service().catalog.read().unwrap().len();
@@ -314,16 +316,19 @@ async fn measure_a_large_index() {
 
     long_questions(&world, &articles).await;
 
-    // From an edit to its being found.
+    // From an edit to its being found, wherever it falls between two looks.
     let mut edits = Vec::new();
     let mut losses = Vec::new();
-    for i in 0..20 {
+    for i in 0..10 {
+        let pause = EVERY * i as u32 / 10;
         let marker = format!("zq{}marker", ["a", "b", "c", "d", "e"][i % 5].repeat(i + 1));
         let text = format!("{}\n\n{marker}", articles[i].text);
+        tokio::time::sleep(pause).await;
         let begun = Instant::now();
         shelf.put(&id(i), "edited", &text, groups(&["staff"]));
         world.until_found(&["staff"], &marker, 1).await;
         edits.push(begun.elapsed());
+        tokio::time::sleep(pause).await;
         let begun = Instant::now();
         shelf.set_access(&id(i), groups(&["board"]));
         world.until_found(&["staff"], &marker, 0).await;
