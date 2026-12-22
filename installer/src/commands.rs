@@ -896,7 +896,8 @@ mod tests {
         let mut a = answers();
         a.images.clear();
         let b = Blueprint::new(&manifest, &a, Subnet::DEFAULT).unwrap();
-        assert!(b.images.contains(release::tests::LAIR));
+        let lair = |i: &&String| i.starts_with(release::tests::LAIR);
+        assert_eq!(b.images.iter().filter(lair).count(), 1);
     }
 
     #[test]

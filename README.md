@@ -50,7 +50,10 @@ sudo ln -sf /var/lib/zerg/zerg-1.4.0/bin/zerg /usr/local/bin/zerg
 ```
 
 Make a link, as here, and not a copy: `zerg` finds what belongs to its
-release beside itself.
+release beside itself. It goes by the digests in there, which were signed. An
+image with another digest is not started, whatever its name: `zerg` says which
+it is, and stops there. Only an image that you name yourself, in
+`answers.yaml`, is taken as it is.
 
 **From source**, with Rust (`rust-toolchain.toml` pins the version, and
 `rustup` fetches it) and a C compiler:
@@ -60,8 +63,11 @@ cargo build --release --locked
 sudo install target/release/zerg /usr/local/bin/
 ```
 
-It fetches the images from their registries. One is on none: the login,
-Lair, is Zerg's own and not open source. `setup` asks for its image, and
+It takes each image by its tag, from this machine if it is there and else
+from its registry, and runs whatever the tag points to: only a release says
+which digest it must have (`digest`, which is `null` in `stack/base.yaml`).
+One image is in no registry: the login, Lair, is Zerg's own and not open
+source. `setup` asks for its image, and
 ["The login's image"](#the-logins-image) says what that must hold.
 
 ## Installing
@@ -161,7 +167,9 @@ zerg rollback
 
 brings back the settings and the versions that ran before. It does not turn
 back the data: should an older version not read what a newer one wrote,
-restore the backup that was taken in between.
+restore the backup that was taken in between. The images of the release
+before must still be on the machine: remove none until the new one has proved
+itself.
 
 To move the data to another disk, run `docker compose down` in the install's
 directory, move the whole data directory as root, keeping its owners (`sudo

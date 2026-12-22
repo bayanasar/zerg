@@ -45,7 +45,8 @@ pub fn blueprint(a: &Answers) -> Blueprint {
 pub struct World {
     /// Everything it was asked to do, in order; not what it was only asked.
     pub log: Vec<String>,
-    pub images: BTreeSet<String>,
+    /// The images it has: by name, or by id for one that has none.
+    pub images: BTreeMap<String, String>,
     pub seen: BTreeMap<String, Seen>,
     /// What is in the way of what: the start of a line of the log, and what
     /// is said on standard error then.
@@ -197,15 +198,28 @@ impl Engine for Fake {
         Ok(vec![Block::parse("172.17.0.0/16").unwrap()])
     }
 
-    fn has_image(&self, image: &str) -> Result<bool, String> {
-        Ok(self.world().images.contains(image))
+    fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        let w = self.world();
+        let of_that_id = w.images.values().find(|id| *id == image);
+        Ok(w.images.get(image).or(of_that_id).cloned())
+    }
+
+    fn tag(&self, image: &str, name: &str) -> Result<Output, String> {
+        if let Err(broken) = self.act(format!("tag {image} {name}")) {
+            return Ok(broken);
+        }
+        let id = self.image_id(image)?.unwrap();
+        self.world().images.insert(name.to_string(), id);
+        Ok(output(0, "", ""))
     }
 
     fn pull(&self, image: &str) -> Result<Output, String> {
         if let Err(broken) = self.act(format!("pull {image}")) {
             return Ok(broken);
         }
-        self.world().images.insert(image.to_string());
+        self.world()
+            .images
+            .insert(image.to_string(), format!("id of {image}"));
         Ok(output(0, "", ""))
     }
 
@@ -364,8 +378,11 @@ impl Engine for Rc<Fake> {
     fn networks(&self) -> Result<Vec<Block>, String> {
         (**self).networks()
     }
-    fn has_image(&self, image: &str) -> Result<bool, String> {
-        (**self).has_image(image)
+    fn image_id(&self, image: &str) -> Result<Option<String>, String> {
+        (**self).image_id(image)
+    }
+    fn tag(&self, image: &str, name: &str) -> Result<Output, String> {
+        (**self).tag(image, name)
     }
     fn pull(&self, image: &str) -> Result<Output, String> {
         (**self).pull(image)

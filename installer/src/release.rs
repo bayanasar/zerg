@@ -1,17 +1,57 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! What this program installs. A release that was loaded from its bundle
-//! lies in a directory of its own, with this program in `bin/` and the
-//! stack manifest beside that; there the manifest names every image, the
-//! login's too. Any other build goes by the manifest it was built with.
+//! What this program installs. A release lies in a directory of its own,
+//! with this program in `bin/` and the stack manifest beside that, which
+//! names every image, the login's too. Which image each name stands for says
+//! its digest there, or, when the release was loaded from a bundle, the list
+//! of what that held: its signature was checked before any of it was put
+//! there. Any other build goes by the manifest it was built with.
 
 use std::fs;
 use std::path::Path;
 
-use crate::manifest::Manifest;
+use serde::Deserialize;
 
-/// The stack manifest's name in a release's directory.
+use crate::manifest::{Bundled, Manifest};
+
+/// The names of the stack manifest and of the list, in a release's directory.
 const STACK: &str = "stack.yaml";
+const LIST: &str = "bundle.json";
+const FORMAT: &str = "zerg-bundle/1";
+
+/// The list, as far as it is read here.
+#[derive(Deserialize)]
+struct List {
+    format: String,
+    parts: Vec<Part>,
+}
+
+#[derive(Deserialize)]
+struct Part {
+    /// An image's repository, and its tag.
+    name: String,
+    version: String,
+    digest: String,
+    /// Only an image has it.
+    image: Option<Image>,
+}
+
+#[derive(Deserialize)]
+struct Image {
+    config: String,
+}
+
+impl Part {
+    fn bundled(&self) -> Option<Bundled> {
+        let named = format!("{}:{}", self.name, self.version);
+        let start = self.digest.strip_prefix("sha256:")?.get(..12)?;
+        Some(Bundled {
+            name: format!("{named}-{start}"),
+            named,
+            ids: vec![self.digest.clone(), self.image.as_ref()?.config.clone()],
+        })
+    }
+}
 
 /// The manifest that this program goes by.
 pub fn manifest() -> Result<Manifest, String> {
@@ -27,23 +67,53 @@ fn manifest_of(program: &Path) -> Result<Manifest, String> {
         .parent()
         .filter(|bin| bin.ends_with("bin"))
         .and_then(Path::parent)
-        .filter(|dir| dir.join(STACK).exists());
+        .filter(|dir| dir.join(STACK).exists() || dir.join(LIST).exists());
     match dir {
         Some(dir) => loaded(dir),
         None => Ok(Manifest::base()),
     }
 }
 
-/// The manifest of the release in `dir`.
+/// The manifest of the release in `dir`, with every image held to be the one
+/// the release was made with.
 fn loaded(dir: &Path) -> Result<Manifest, String> {
-    let path = dir.join(STACK);
-    let at = |e: String| format!("{}: {e}", path.display());
-    let text = fs::read_to_string(&path).map_err(|e| at(e.to_string()))?;
-    Manifest::from_yaml(&text).map_err(at)
+    let at = |name: &str, e: String| format!("{}: {e}", dir.join(name).display());
+    let read = |name: &str| fs::read_to_string(dir.join(name)).map_err(|e| at(name, e.to_string()));
+    let mut manifest = Manifest::from_yaml(&read(STACK)?).map_err(|e| at(STACK, e))?;
+    let images = match dir.join(LIST).exists() {
+        true => bundled(&read(LIST)?).map_err(|e| at(LIST, e))?,
+        false => Vec::new(),
+    };
+    for c in manifest.services.iter_mut().flat_map(|s| &mut s.containers) {
+        let Some((image, tag)) = c.image.as_ref().zip(c.tag.as_ref()) else {
+            continue;
+        };
+        let named = format!("{image}:{tag}");
+        c.bundled = images.iter().find(|b| b.named == named).cloned();
+        if c.bundled.is_none() && c.digest.is_none() {
+            return Err(at(
+                STACK,
+                format!("{named} has no digest, and is not in a {LIST} beside it: this release is not whole"),
+            ));
+        }
+    }
+    Ok(manifest)
+}
+
+/// The images of the list.
+fn bundled(list: &str) -> Result<Vec<Bundled>, String> {
+    let list: List = serde_json::from_str(list).map_err(|e| e.to_string())?;
+    if list.format != FORMAT {
+        return Err(format!("its format is {:?}, and not {FORMAT}", list.format));
+    }
+    Ok(list.parts.iter().filter_map(Part::bundled).collect())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
     use super::*;
     use crate::answers::Answers;
     use crate::files::Scratch;
@@ -59,8 +129,32 @@ pub(crate) mod tests {
         assert_eq!(source.matches(login).count(), 1);
         let (image, tag) = LAIR.split_once(':').unwrap();
         let named = format!("{login}        image: {image}\n        tag: \"{tag}\"\n");
-        fs::write(dir.join(STACK), source.replace(login, &named)).unwrap();
+        let stack = source.replace(login, &named);
+        fs::write(dir.join(STACK), &stack).unwrap();
+        let mut parts =
+            vec![json!({"kind": "stack", "name": STACK, "version": "1.0", "digest": id("stack")})];
+        for (_, c) in Manifest::from_yaml(&stack).unwrap().containers() {
+            if let Some((image, tag)) = c.image.as_ref().zip(c.tag.as_ref()) {
+                let named = format!("{image}:{tag}");
+                parts.push(json!({
+                    "kind": "image", "name": image, "version": tag, "licence": c.licence,
+                    "digest": id(&named), "size": 1,
+                    "image": {"config": id(&format!("the config of {named}")), "layers": [], "unpacked": 1},
+                }));
+            }
+        }
+        let list = json!({"format": FORMAT, "name": "zerg", "parts": parts, "members": []});
+        fs::write(dir.join(LIST), list.to_string()).unwrap();
         dir
+    }
+
+    /// An id of its own for each thing.
+    pub(crate) fn id(of: &str) -> String {
+        let hex: String = Sha256::digest(of)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("sha256:{hex}")
     }
 
     pub(crate) fn of_a_release(name: &str) -> Manifest {
@@ -88,10 +182,65 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_releases_manifest_that_cannot_be_read_is_not_replaced() {
+    fn a_bundles_image_has_a_name_of_its_own_and_its_ids() {
+        let m = of_a_release("release-images");
+        let a = Answers::default();
+        let image = |c: &str| m.image(m.container(c).unwrap().1, &a).unwrap();
+        let name = format!("{LAIR}-{}", &id(LAIR)[7..19]);
+        assert_eq!(image("lair"), name);
+        assert_eq!(image("lair-migrate"), name);
+        let lair = m.container("lair").unwrap().1;
+        assert_eq!(
+            lair.bundled,
+            Some(Bundled {
+                named: LAIR.into(),
+                name,
+                ids: vec![id(LAIR), id(&format!("the config of {LAIR}"))],
+            })
+        );
+        // One the person names is theirs.
+        let mut a = Answers::default();
+        a.images.insert("lair".into(), LAIR.into());
+        assert_eq!(m.image(lair, &a).as_deref(), Some(LAIR));
+    }
+
+    #[test]
+    fn a_release_without_a_bundle_has_the_digests_in_its_manifest() {
+        let dir = release("release-pinned");
+        fs::remove_file(dir.join(LIST)).unwrap();
+        let stack = fs::read_to_string(dir.join(STACK)).unwrap();
+        let pin = format!("digest: {}", id("one"));
+        let stack = stack.replace("digest: null", &pin).replace(
+            &format!("tag: \"{}\"\n", LAIR.split_once(':').unwrap().1),
+            &format!("tag: \"1.0\"\n        {pin}\n"),
+        );
+        fs::write(dir.join(STACK), stack).unwrap();
+        let m = manifest_of(&dir.join("bin/zerg")).unwrap();
+        for (_, c) in m.containers() {
+            let image = m.image(c, &Answers::default()).unwrap();
+            assert!(image.ends_with(&id("one")), "{image}");
+        }
+    }
+
+    #[test]
+    fn a_release_that_is_not_whole_is_not_taken_for_another_build() {
         let dir = release("release-broken");
+        let err = || manifest_of(&dir.join("bin/zerg")).unwrap_err();
+        let list = fs::read_to_string(dir.join(LIST)).unwrap();
+        let with = |text: &str| fs::write(dir.join(LIST), text).unwrap();
+        with(&list.replace("bundle/1", "bundle/2"));
+        assert!(err().contains("zerg-bundle/2"), "{}", err());
+        with(&list.replace("docker.io/library/caddy", "docker.io/library/coddy"));
+        assert!(err().contains("docker.io/library/caddy:"), "{}", err());
+        assert!(err().contains("has no digest"), "{}", err());
+        with("{");
+        assert!(err().contains("bundle.json: "), "{}", err());
+        fs::remove_file(dir.join(LIST)).unwrap();
+        assert!(err().contains("has no digest"), "{}", err());
+        with(&list);
         fs::write(dir.join(STACK), "version: 7\n").unwrap();
-        let err = manifest_of(&dir.join("bin/zerg")).unwrap_err();
-        assert!(err.contains("stack.yaml: "), "{err}");
+        assert!(err().contains("stack.yaml: "), "{}", err());
+        fs::remove_file(dir.join(STACK)).unwrap();
+        assert!(err().contains("stack.yaml: "), "{}", err());
     }
 }

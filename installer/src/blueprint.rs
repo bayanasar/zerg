@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::answers::Answers;
 use crate::lair::Lair;
-use crate::manifest::{Kind, Login, Manifest, Role, Secret};
+use crate::manifest::{Bundled, Kind, Login, Manifest, Role, Secret};
 use crate::network::Subnet;
 use crate::render::{self, needed_secrets, render, Rendered};
 
@@ -25,6 +25,9 @@ pub struct Blueprint {
     pub secrets: Vec<Secret>,
     /// Every image it runs.
     pub images: BTreeSet<String>,
+    /// Those of them that a bundle brought.
+    #[serde(default)]
+    pub bundled: Vec<Bundled>,
     /// The containers that run all the time, and those that run once and
     /// must end well.
     pub services: BTreeSet<String>,
@@ -84,6 +87,7 @@ impl Blueprint {
         };
         let (_, entry) = m.with_role(Role::Entry).expect("a validated manifest");
         let (_, backup) = m.with_role(Role::Backup).expect("a validated manifest");
+        let images: BTreeSet<String> = m.wanted(a).filter_map(|(_, c)| m.image(c, a)).collect();
         let mut jobs = of(Kind::Job);
         jobs.insert(render::PREPARE.into());
         Ok(Blueprint {
@@ -91,7 +95,12 @@ impl Blueprint {
             network,
             rendered,
             secrets: needed_secrets(m, a).into_iter().cloned().collect(),
-            images: m.wanted(a).filter_map(|(_, c)| m.image(c, a)).collect(),
+            bundled: m
+                .containers()
+                .filter_map(|(_, c)| c.bundled.clone())
+                .filter(|b| images.contains(&b.name))
+                .collect(),
+            images,
             services: of(Kind::Service),
             jobs,
             first: setups(false),

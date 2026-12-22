@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::answers::Answers;
+use crate::apply;
 use crate::engine::{Docker, Engine};
 use crate::facts::scrub;
 use crate::install::{self, Install, State};
@@ -346,7 +347,15 @@ impl Restore {
         };
         let project = self.project.as_deref().unwrap_or("zerg");
         let engine = Docker::new(&self.dir, project);
-        if !engine.has_image(&image)? {
+        let bundled = self.image.is_none().then_some(restic.bundled.as_ref());
+        if let Some(bundled) = bundled.flatten() {
+            if let Some(other) = apply::find(&engine, bundled)? {
+                return Err(format!(
+                    "not the image of this release, which reads the backups:\n{other}\nWhat to do: {}",
+                    apply::LOAD
+                ));
+            }
+        } else if engine.image_id(&image)?.is_none() {
             let out = engine.pull(&image)?;
             if !out.ok() {
                 return Err(format!(

@@ -13,6 +13,7 @@ use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
 use crate::facts::scrub;
 use crate::install::{self, Install, State};
+use crate::manifest::Bundled;
 use crate::network::{Block, Subnet};
 use crate::render::PREPARE;
 use crate::secrets::{new_id, Secrets};
@@ -83,11 +84,24 @@ impl Apply<'_> {
         Ok(link)
     }
 
-    /// Gets the images that are not on this machine yet.
+    /// Gets the images that are not on this machine yet. Those of a bundle
+    /// must be: whatever else could be had under their names is not what the
+    /// release was signed with.
     fn fetch(&self) -> Result<(), String> {
+        let b = self.blueprint;
+        let mut others = Vec::new();
+        for bundled in &b.bundled {
+            others.extend(find(self.engine, bundled)?);
+        }
+        if !others.is_empty() {
+            return Err(with_hint(
+                &format!("not the images of this release:\n{}", others.join("\n")),
+                Some(LOAD.into()),
+            ));
+        }
         let mut missing = Vec::new();
-        for image in &self.blueprint.images {
-            if !self.engine.has_image(image)? {
+        for image in &b.images {
+            if self.engine.image_id(image)?.is_none() {
                 missing.push(image);
             }
         }
@@ -99,13 +113,18 @@ impl Apply<'_> {
             ));
             let out = self.engine.pull(image)?;
             if !out.ok() {
-                return Err(with_hint(
-                    &format!(
-                        "the image {image} could not be fetched: {}",
-                        scrub(out.stderr.trim())
-                    ),
-                    pull_hint(image, &out.stderr),
-                ));
+                let mut text = format!(
+                    "the image {image} could not be fetched: {}",
+                    scrub(out.stderr.trim())
+                );
+                if let Some((name, digest)) = image.split_once('@') {
+                    if let Some(id) = self.engine.image_id(name)? {
+                        text += &format!(
+                            "\nThe image that is {name} on this machine was not taken for it: its id is {id}, and Docker does not know it as {digest}"
+                        );
+                    }
+                }
+                return Err(with_hint(&text, pull_hint(image, &out.stderr)));
             }
         }
         Ok(())
@@ -315,6 +334,45 @@ impl Apply<'_> {
     }
 }
 
+/// What a person can do when an image of the release's bundle is not there.
+pub const LOAD: &str = "load the bundle it is from again, with `zerg-bundle load`";
+
+/// Finds an image that a bundle brought, whatever has the name it came with
+/// by now, and gives it one that no other image is given. Returns in words
+/// what is there instead, if it is not.
+pub fn find(engine: &dyn Engine, image: &Bundled) -> Result<Option<String>, String> {
+    let is = |name: &str| -> Result<bool, String> {
+        Ok(engine
+            .image_id(name)?
+            .is_some_and(|id| image.ids.contains(&id)))
+    };
+    if is(&image.name)? {
+        return Ok(None);
+    }
+    for id in &image.ids {
+        if is(id)? {
+            let out = engine.tag(id, &image.name)?;
+            return match out.ok() {
+                true => Ok(None),
+                false => Err(format!(
+                    "{} could not be named {}: {}",
+                    image.named,
+                    image.name,
+                    scrub(out.stderr.trim())
+                )),
+            };
+        }
+    }
+    let there = match engine.image_id(&image.named)? {
+        Some(id) => format!(
+            "is another image here: its id is {id}, and not {}",
+            image.ids.join(" or ")
+        ),
+        None => "is not on this machine".into(),
+    };
+    Ok(Some(format!("  {} {there}", image.named)))
+}
+
 fn down(s: &Seen) -> bool {
     matches!(
         s.state.as_str(),
@@ -461,6 +519,8 @@ mod tests {
     use crate::fake::{answers, blueprint, Fake};
     use crate::files::Scratch;
     use crate::install::Which;
+    use crate::manifest::Manifest;
+    use crate::release::tests::{id, of_a_release};
 
     struct Dir(Scratch);
 
@@ -617,6 +677,124 @@ mod tests {
         assert!(!engine.log().iter().any(|l| l.starts_with("up")));
         assert!(!dir.0.join("compose.yaml").exists());
         assert!(!dir.0.join("history").exists());
+    }
+
+    /// What an install from a release's bundle is made of, and an engine
+    /// with the images it brought.
+    fn bundled(name: &str) -> (Blueprint, Fake) {
+        let mut a = answers();
+        a.images.clear();
+        let b = Blueprint::new(&of_a_release(name), &a, Subnet::DEFAULT).unwrap();
+        assert_eq!(b.bundled.len(), b.images.len());
+        let engine = Fake::new(&b);
+        for i in &b.bundled {
+            // As Docker's older image store knows it.
+            let id = i.ids[1].clone();
+            engine.world().images.insert(i.named.clone(), id);
+        }
+        (b, engine)
+    }
+
+    #[test]
+    fn a_bundles_images_are_never_fetched() {
+        let dir = Dir::new("bundled");
+        let (b, engine) = bundled("apply-bundled");
+        dir.run(&engine, &b).0.unwrap();
+        let log = engine.log();
+        assert!(!log.iter().any(|l| l.starts_with("pull")), "{log:#?}");
+        // What runs is named for its content, so that another image under
+        // the old name is not started in its place, now or later.
+        let compose = std::fs::read_to_string(dir.0.join("compose.yaml")).unwrap();
+        for i in &b.bundled {
+            assert!(compose.contains(&format!("{}\n", i.name)), "{}", i.name);
+            assert!(!compose.contains(&format!("{}\n", i.named)), "{}", i.named);
+            let other = "sha256:other".to_string();
+            engine.world().images.insert(i.named.clone(), other);
+        }
+        dir.run(&engine, &b).0.unwrap();
+        let log = engine.log();
+        assert!(!log.iter().any(|l| l.starts_with("tag")), "{log:#?}");
+    }
+
+    #[test]
+    fn an_image_that_is_not_the_one_the_release_names_is_refused() {
+        let dir = Dir::new("other-image");
+        let (b, engine) = bundled("apply-other-image");
+        let caddy = b.bundled.iter().find(|i| i.named.contains("caddy"));
+        let lair = b.bundled.iter().find(|i| i.named.contains("lair"));
+        let (caddy, lair) = (caddy.unwrap(), lair.unwrap());
+        {
+            let mut w = engine.world();
+            let other = "sha256:other".to_string();
+            w.images.insert(caddy.named.clone(), other.clone());
+            // Nor under the name it is given here.
+            w.images.insert(caddy.name.clone(), other);
+            w.images.remove(&lair.named);
+        }
+        let e = dir.run(&engine, &b).0.unwrap_err();
+        let line = format!(
+            "{} is another image here: its id is sha256:other, and not {} or {}",
+            caddy.named, caddy.ids[0], caddy.ids[1]
+        );
+        assert!(e.contains(&line), "{e}");
+        assert!(e.contains(&format!("{} is not on this machine", lair.named)));
+        assert!(e.contains("zerg-bundle load"), "{e}");
+        let log = engine.log();
+        let started = |l: &String| l.starts_with("up") || l.starts_with("pull");
+        assert!(!log.iter().any(started), "{log:#?}");
+        assert!(!dir.0.join("compose.yaml").exists());
+        assert!(!dir.0.join("history").exists());
+
+        // As containerd's image store knows them; and one whose name went to
+        // another image is found all the same.
+        {
+            let mut w = engine.world();
+            w.images.insert(lair.named.clone(), lair.ids[0].clone());
+            w.images.insert("elsewhere".into(), caddy.ids[0].clone());
+        }
+        dir.run(&engine, &b).0.unwrap();
+        assert_eq!(engine.world().images[&caddy.name], caddy.ids[0]);
+    }
+
+    #[test]
+    fn a_pinned_image_is_fetched_by_its_digest_whatever_has_its_tag() {
+        let dir = Dir::new("pinned");
+        let digest = id("the one");
+        let mut m = Manifest::base();
+        let mut containers = m.services.iter_mut().flat_map(|s| &mut s.containers);
+        let caddy = containers.find(|c| c.name == "caddy").unwrap();
+        caddy.digest = Some(digest.clone());
+        let by_tag = format!(
+            "{}:{}",
+            caddy.image.as_ref().unwrap(),
+            caddy.tag.as_ref().unwrap()
+        );
+        let pinned = format!("{by_tag}@{digest}");
+        let b = Blueprint::new(&m, &answers(), Subnet::DEFAULT).unwrap();
+        let engine = Fake::new(&b);
+        engine
+            .world()
+            .images
+            .insert(by_tag.clone(), "sha256:other".into());
+        let pull = format!("pull {pinned}");
+        engine.world().broken.insert(
+            pull.clone(),
+            "dial tcp: lookup docker.io: no such host".into(),
+        );
+        let e = dir.run(&engine, &b).0.unwrap_err();
+        let line = format!(
+            "The image that is {by_tag} on this machine was not taken for it: its id is sha256:other, and Docker does not know it as {digest}"
+        );
+        assert!(e.contains(&line), "{e}");
+        assert!(!dir.0.join("compose.yaml").exists());
+
+        engine.world().broken.clear();
+        engine.log();
+        dir.run(&engine, &b).0.unwrap();
+        assert!(engine.log().contains(&pull));
+        let compose = std::fs::read_to_string(dir.0.join("compose.yaml")).unwrap();
+        assert!(compose.contains(&pinned));
+        assert!(!compose.contains(&format!("{by_tag}\n")));
     }
 
     #[test]

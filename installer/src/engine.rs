@@ -43,8 +43,11 @@ pub trait Engine {
     fn seen(&self) -> Result<Vec<Seen>, String>;
     /// The addresses Docker's networks have, but for the project's own.
     fn networks(&self) -> Result<Vec<Block>, String>;
-    /// Whether the image is on this machine.
-    fn has_image(&self, image: &str) -> Result<bool, String>;
+    /// The id of the image that has this name, or this id, if one on this
+    /// machine does.
+    fn image_id(&self, image: &str) -> Result<Option<String>, String>;
+    /// Gives an image another name.
+    fn tag(&self, image: &str, name: &str) -> Result<Output, String>;
     fn pull(&self, image: &str) -> Result<Output, String>;
     /// Starts the containers named, or with none every one of the project's,
     /// and those they wait for. One whose settings did not change is left
@@ -179,12 +182,16 @@ impl Engine for Docker {
         Ok(parse_networks(&out.stdout, &self.project))
     }
 
-    fn has_image(&self, image: &str) -> Result<bool, String> {
+    fn image_id(&self, image: &str) -> Result<Option<String>, String> {
         let out = self.docker(
             &["image", "inspect", "--format", "{{.Id}}", image],
             ASK_LIMIT,
         )?;
-        Ok(out.ok())
+        Ok(out.ok().then(|| out.stdout.trim().to_string()))
+    }
+
+    fn tag(&self, image: &str, name: &str) -> Result<Output, String> {
+        self.docker(&["image", "tag", image, name], ASK_LIMIT)
     }
 
     fn pull(&self, image: &str) -> Result<Output, String> {

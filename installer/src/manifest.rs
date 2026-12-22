@@ -86,6 +86,20 @@ pub enum When {
     Search,
 }
 
+/// An image that a release's bundle brought to this machine, as its list has
+/// it. Docker does not always know one that was loaded, and not fetched, by
+/// its digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundled {
+    /// The name it was loaded under. Another image may have it by now.
+    pub named: String,
+    /// The one this program gives it: that, with the start of its digest.
+    pub name: String,
+    /// The ids Docker may have for it: the digest of its manifest, or in an
+    /// older image store that of its config.
+    pub ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Container {
@@ -105,9 +119,14 @@ pub struct Container {
     /// Another container, whose image this one runs too.
     #[serde(default)]
     pub image_of: Option<String>,
-    /// `sha256:…`, filled when images are mirrored.
+    /// `sha256:…`: the image is this one, whatever its tag points to by
+    /// now. A release fills it in.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Which image it is when a bundle brought it. The bundle says so, not
+    /// the manifest (`release.rs`).
+    #[serde(skip)]
+    pub bundled: Option<Bundled>,
     /// The SPDX licence of what the image runs.
     pub licence: String,
     #[serde(default)]
@@ -510,6 +529,9 @@ impl Manifest {
         };
         if let Some(named) = answers.images.get(&c.name) {
             return Some(named.clone());
+        }
+        if let Some(bundled) = &c.bundled {
+            return Some(bundled.name.clone());
         }
         let (image, tag) = (c.image.as_ref()?, c.tag.as_ref()?);
         Some(match &c.digest {

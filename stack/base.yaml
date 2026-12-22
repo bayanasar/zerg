@@ -32,10 +32,11 @@
 #
 # Images are the upstream's own (see THIRD-PARTY.md for each licence and
 # what passing an image on asks of us), pinned to an exact tag. `digest`
-# is filled in when the images are mirrored for an offline install. The
-# login's image is not public, and is not named here: a release's own
-# manifest names it, and with a build from source the answers do
-# (README.md, "The login's image").
+# is null here, so a build from source runs whatever the tag points to. A
+# release fills it in, and what has another digest does not run. The login's
+# image is not public, and is not named here: a release's own manifest names
+# it, and with a build from source the answers do (README.md, "The login's
+# image").
 
 version: 1
 tier: base
