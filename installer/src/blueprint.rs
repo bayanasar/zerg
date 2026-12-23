@@ -115,7 +115,7 @@ impl Blueprint {
             backup: backup.name.clone(),
             entry: Entry {
                 container: entry.name.clone(),
-                ca: m.own_authority().map(|t| t.acme_ca_root.clone()),
+                ca: m.own_authority(a).map(|t| t.acme_ca_root.clone()),
             },
             routes: render::routes(m, a)
                 .map(|(c, r)| Route {

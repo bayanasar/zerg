@@ -28,7 +28,7 @@ pub fn start_page(m: &Manifest, a: &Answers) -> String {
         })
         .chain(sites(m, a).filter_map(|s| Some(listed(&s.host, s.page.as_ref()?, ""))))
         .collect();
-    let page = match m.own_authority() {
+    let page = match m.own_authority(a) {
         Some(_) => without_marks(PAGE),
         None => without_certificate(PAGE),
     };

@@ -578,7 +578,7 @@ impl Renderer<'_> {
                 Kind::Task => vec![TASK],
                 Kind::Service | Kind::Job => Vec::new(),
             },
-            user: c.user.clone(),
+            user: c.user.as_ref().map(|u| expand(u, &ctx)).transpose()?,
             entrypoint: fill(&c.entrypoint)?,
             command: fill(&c.command)?,
             environment: c
@@ -624,15 +624,15 @@ impl Renderer<'_> {
     /// The job that makes the data directories that must belong to a given
     /// owner, and gives them to it.
     fn prepare(&self) -> Result<ComposeService, String> {
-        let owned: BTreeSet<(String, &str)> = self
-            .m
-            .wanted(self.a)
-            .flat_map(|(s, c)| {
-                c.mounts
-                    .iter()
-                    .filter_map(move |mt| Some((self.data_path(s, mt)?, mt.owner.as_deref()?)))
-            })
-            .collect();
+        let ctx = self.m.context(self.a, self.network);
+        let mut owned = BTreeSet::new();
+        for (s, c) in self.m.wanted(self.a) {
+            for mt in &c.mounts {
+                if let Some((path, owner)) = self.data_path(s, mt).zip(mt.owner.as_ref()) {
+                    owned.insert((path, expand(owner, &ctx)?));
+                }
+            }
+        }
         let (_, helper) = self
             .m
             .container(&self.m.helper)
@@ -680,7 +680,7 @@ impl Renderer<'_> {
         // Each site names its issuer. A global `acme_ca` or `cert_issuer` is
         // not enough: Caddy still gives names under .internal, .local and the
         // like certificates of its own, unless the site sets an issuer.
-        let tls = m.own_authority();
+        let tls = m.own_authority(a);
         let import = match tls {
             Some(tls) => {
                 s += &format!(

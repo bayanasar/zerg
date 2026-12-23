@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::answers::{normal_absolute, Answers, Provider};
+use crate::answers::{normal_absolute, Answers, Provider, Tier};
 use crate::network::Subnet;
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -119,6 +119,10 @@ pub enum When {
     ModelProvider,
     /// Only if `search` is answered yes.
     Search,
+    /// Only if the certificates are the install's own.
+    OwnCertificates,
+    /// Only if whoever has one of its names answers for it by itself.
+    LocalNames,
 }
 
 /// An image that a release's bundle brought to this machine, as its list has
@@ -528,11 +532,14 @@ impl Container {
 
     /// Every string a placeholder may be in.
     fn templated(&self) -> impl Iterator<Item = &str> {
+        let owners = self.mounts.iter().filter_map(|m| m.owner.as_ref());
         self.env
             .values()
             .chain(self.files.values())
             .chain(self.entrypoint.iter().flatten())
             .chain(self.command.iter().flatten())
+            .chain(self.user.iter())
+            .chain(owners)
             .map(String::as_str)
     }
 
@@ -551,6 +558,8 @@ impl Service {
             Some(When::Office) => answers.office,
             Some(When::ModelProvider) => answers.model_provider != Provider::None,
             Some(When::Search) => answers.search,
+            Some(When::OwnCertificates) => answers.own_certificates(),
+            Some(When::LocalNames) => answers.local_names(),
         }
     }
 
@@ -587,6 +596,8 @@ pub struct Context {
     /// one.
     pub issuer: Option<String>,
     pub login_internal: Option<String>,
+    /// `uid:gid` of whoever a household's folders are. None in a company.
+    pub files_user: Option<String>,
     /// Every public name, with a space between each two, and the port they
     /// are served on.
     pub names: String,
@@ -595,6 +606,12 @@ pub struct Context {
 }
 
 impl Manifest {
+    /// What a person who only agrees would have answered.
+    pub fn default_answers(&self) -> Answers {
+        let tier = Tier::ALL.into_iter().find(|t| t.name() == self.tier);
+        Answers::of(tier.unwrap_or(Tier::Base))
+    }
+
     pub fn from_yaml(text: &str) -> Result<Manifest, String> {
         let m: Manifest = serde_norway::from_str(text).map_err(|e| format!("manifest: {e}"))?;
         m.validate()?;
@@ -677,6 +694,7 @@ impl Manifest {
                 .zip(route)
                 .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?))),
             entry_address: network.entry().to_string(),
+            files_user: answers.home.as_ref().map(|h| h.files_user.clone()),
             names: self.names(answers).join(" "),
             https_port: answers.entry.https_port,
             urls,
@@ -728,9 +746,9 @@ impl Manifest {
 
     /// Where the entry's certificates come from, if not from a public
     /// authority.
-    pub fn own_authority(&self) -> Option<&Tls> {
+    pub fn own_authority<'a>(&'a self, answers: &Answers) -> Option<&'a Tls> {
         let (_, entry) = self.with_role(Role::Entry)?;
-        entry.tls.as_ref()
+        entry.tls.as_ref().filter(|_| answers.own_certificates())
     }
 
     /// Everything a manifest must be before anything is made from it. All
@@ -862,7 +880,7 @@ impl Manifest {
             Some(_) => {}
         }
 
-        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
+        let ctx = self.context(&self.default_answers(), Subnet::DEFAULT);
         let mut used = BTreeSet::new();
         let mut hosts = BTreeSet::new();
         let mut clients = BTreeSet::new();
@@ -1071,6 +1089,7 @@ impl Manifest {
                     ));
                 }
                 if let Some(o) = &m.owner {
+                    let o = expand(o, &ctx).unwrap_or_default();
                     let ok = m.data.is_some()
                         && o.split_once(':').is_some_and(|(u, g)| {
                             u.parse::<u32>().is_ok() && g.parse::<u32>().is_ok()
@@ -1272,7 +1291,7 @@ impl Manifest {
     /// one.
     fn site_faults(&self, c: &Container, site: &Site) -> Vec<String> {
         let mut e = Vec::new();
-        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
+        let ctx = self.context(&self.default_answers(), Subnet::DEFAULT);
         let kept = |path: &str| {
             let mut data = c.mounts.iter().filter(|m| m.data.is_some());
             normal_absolute(path) && url_chars(path) && data.any(|m| under(path, &m.at))
@@ -1412,6 +1431,10 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
             None if name == "entry_address" => ctx.entry_address.clone(),
             None if name == "names" => ctx.names.clone(),
             None if name == "https_port" => ctx.https_port.to_string(),
+            None if name == "files_user" => ctx
+                .files_user
+                .clone()
+                .ok_or("{{files_user}}: only a home has one")?,
             Some(("url", host)) => ctx
                 .urls
                 .get(host)

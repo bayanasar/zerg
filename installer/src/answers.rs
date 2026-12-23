@@ -18,9 +18,11 @@ pub const ANSWERS_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub struct Answers {
     pub version: u32,
-    /// Only `base` in v0; the cluster and private-model tiers come later.
+    /// Which edition it is: `base` for a company, `home` for a household.
+    /// The cluster and private-model tiers come later.
     pub tier: Tier,
-    /// The name people use to reach the portal inside the company.
+    /// The name people use to reach the portal inside the company, or the
+    /// home.
     pub portal_domain: String,
     /// What the organisation is called. The login shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,6 +30,9 @@ pub struct Answers {
     /// The first person who can sign in, and who lets in everyone else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_admin: Option<FirstAdmin>,
+    /// What only a home has to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Home>,
     /// Where every service keeps its data, inside the Linux that runs them.
     pub data_dir: String,
     /// Where backups go: another disk, not `data_dir`'s.
@@ -76,6 +81,57 @@ pub struct FirstAdmin {
     pub address: String,
 }
 
+/// A household, and where its files are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Home {
+    /// Who has the say in it, and is given the first way in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
+    /// From where it is reached.
+    pub reach: Reach,
+    /// Where pub keeps the household's files: what it is given, in
+    /// `store`, and what a PC is to take from it, in `delivered`. It is the
+    /// household's own, and not in the backups.
+    pub folder: String,
+    /// `uid:gid` of whoever that folder is.
+    pub files_user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owner {
+    /// Their name in the household, which never changes and is never given
+    /// to another: small letters, digits and `-`.
+    pub name: String,
+    /// What they are called.
+    pub called: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reach {
+    /// On the home's own network, by certificates of the install's own.
+    Home,
+    /// From anywhere, by a domain of the owner's and public certificates.
+    Anywhere,
+}
+
+/// The names of a home's own network end in this. No server keeps them:
+/// whoever has one answers for it when it is asked (RFC 6762).
+const LOCAL: &str = ".local";
+
+impl Default for Home {
+    fn default() -> Home {
+        Home {
+            owner: None,
+            reach: Reach::Home,
+            folder: "/srv/pub".into(),
+            files_user: "1000:1000".into(),
+        }
+    }
+}
+
 pub const DEFAULT_PROJECT: &str = "zerg";
 
 fn default_project() -> String {
@@ -122,6 +178,19 @@ impl Entry {
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Base,
+    Home,
+}
+
+impl Tier {
+    pub const ALL: [Tier; 2] = [Tier::Base, Tier::Home];
+
+    /// As a manifest names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Base => "base",
+            Tier::Home => "home",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +229,7 @@ impl Default for Answers {
             portal_domain: "zerg.internal".into(),
             organisation: None,
             first_admin: None,
+            home: None,
             data_dir: "/srv/zerg".into(),
             backup_dir: "/srv/zerg-backup".into(),
             model_provider: Provider::None,
@@ -175,6 +245,32 @@ impl Default for Answers {
 }
 
 impl Answers {
+    /// What is so until something else is answered.
+    pub fn of(tier: Tier) -> Answers {
+        let base = Answers::default();
+        match tier {
+            Tier::Base => base,
+            Tier::Home => Answers {
+                tier,
+                portal_domain: "home.local".into(),
+                home: Some(Home::default()),
+                ..base
+            },
+        }
+    }
+
+    /// Whether the entry's certificates are the install's own, which a
+    /// computer trusts only once it was told to.
+    pub fn own_certificates(&self) -> bool {
+        !matches!(&self.home, Some(h) if h.reach == Reach::Anywhere)
+    }
+
+    /// Whether its names are the kind that whoever has one answers for,
+    /// and there are others to answer.
+    pub fn local_names(&self) -> bool {
+        self.home.is_some() && self.portal_domain.ends_with(LOCAL) && !self.entry.loopback()
+    }
+
     pub fn from_yaml(text: &str) -> Result<Answers, String> {
         let a: Answers = serde_norway::from_str(text).map_err(|e| format!("answers: {e}"))?;
         a.check()?;
@@ -219,6 +315,7 @@ impl Answers {
                 ));
             }
         }
+        self.check_home()?;
         for (container, image) in &self.images {
             if !valid_image(image) {
                 return Err(format!(
@@ -263,9 +360,58 @@ impl Answers {
         Ok(())
     }
 
+    /// What only a home answers, and has to.
+    fn check_home(&self) -> Result<(), String> {
+        let wrong = |what: String| Err(format!("answers: {what}"));
+        let h = match (&self.home, self.tier) {
+            (None, Tier::Base) => return Ok(()),
+            (Some(h), Tier::Home) => h,
+            (None, _) => return wrong("tier home needs `home`".into()),
+            (Some(_), _) => return wrong("`home` is for tier home alone".into()),
+        };
+        if let Some(o) = &h.owner {
+            if !household_name(&o.name) {
+                return wrong(format!("the owner's name {:?} must be {NAME}", o.name));
+            }
+            if !person_text(&o.called) {
+                return wrong(format!("what the owner is called must be {PERSON_TEXT}"));
+            }
+        }
+        if let Err(why) = home_domain(&self.portal_domain, h.reach) {
+            return wrong(format!(
+                "portal_domain {:?} must be {why}",
+                self.portal_domain
+            ));
+        }
+        if !normal_absolute(&h.folder) || !composable(&h.folder) {
+            return wrong(format!("home's folder {:?} must be {PATH}", h.folder));
+        }
+        for kept in [&self.data_dir, &self.backup_dir] {
+            if under(&h.folder, kept) || under(kept, &h.folder) {
+                return wrong(format!(
+                    "home's folder {:?} must be apart from data_dir and backup_dir",
+                    h.folder
+                ));
+            }
+        }
+        let ids = h.files_user.split_once(':');
+        if !ids.is_some_and(|(u, g)| u.parse::<u32>().is_ok() && g.parse::<u32>().is_ok()) {
+            return wrong(format!(
+                "home's files_user {:?} must be uid:gid",
+                h.files_user
+            ));
+        }
+        Ok(())
+    }
+
     /// The public name of the route `host`.
     pub fn name_of(&self, host: &str) -> String {
-        format!("{host}.{}", self.portal_domain)
+        match self.portal_domain.strip_suffix(LOCAL) {
+            // What looks such names up on many systems takes no name of
+            // more than two parts for one of them.
+            Some(home) if self.home.is_some() => format!("{host}-{home}{LOCAL}"),
+            _ => format!("{host}.{}", self.portal_domain),
+        }
     }
 
     /// What a browser opens to reach the route `host`.
@@ -325,6 +471,32 @@ fn valid_domain(d: &str) -> bool {
 }
 
 const PERSON_TEXT: &str = "1 to 100 characters on one line";
+const PATH: &str = "an absolute Linux path, written plainly, without `:`, `$` or spaces";
+const NAME: &str = "1 to 64 small letters, digits and `-`, and not begin with `-`";
+
+/// A name in the household, as its log and its gateway take one.
+fn household_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Whether a home reached from there can have this name.
+fn home_domain(d: &str, reach: Reach) -> Result<(), &'static str> {
+    // The names under it are made of it, with a word more.
+    const ROOM: usize = 63 - "preview-".len();
+    let local = d.strip_suffix(LOCAL);
+    match (reach, local) {
+        (Reach::Home, Some(home)) if home.contains('.') || home.len() > ROOM => {
+            Err("one word before .local, like home.local")
+        }
+        (Reach::Home, _) => Ok(()),
+        // No authority gives certificates for a name that anyone could have.
+        (Reach::Anywhere, None) if d.contains('.') && !d.ends_with(".internal") => Ok(()),
+        (Reach::Anywhere, _) => Err("a domain of your own, like home.example.com"),
+    }
+}
 
 /// A name a person reads: the organisation's, or a person's.
 fn person_text(s: &str) -> bool {
@@ -576,7 +748,7 @@ fn ask_port(
 fn absolute(s: &str) -> Result<String, &'static str> {
     (normal_absolute(s) && composable(s))
         .then(|| s.to_string())
-        .ok_or("an absolute Linux path, written plainly, without `:`, `$` or spaces")
+        .ok_or(PATH)
 }
 
 /// Asks a question whose answer is yes unless it is no.
@@ -971,5 +1143,60 @@ mod tests {
         assert_eq!(a.model_provider, Provider::Kimi);
         assert!(!a.office);
         assert!(out.contains("that must be kimi, minimax or none"));
+    }
+
+    fn at_home() -> Answers {
+        Answers::of(Tier::Home)
+    }
+
+    #[test]
+    fn what_a_home_answers_goes_together() {
+        type Change = fn(&mut Answers);
+        let wrong: [(&str, Change); 9] = [
+            ("needs `home`", |a| a.home = None),
+            ("for tier home alone", |a| a.tier = Tier::Base),
+            ("must be apart", |a| {
+                a.home.as_mut().unwrap().folder = "/srv/zerg/files".into()
+            }),
+            ("must be apart", |a| {
+                a.backup_dir = "/srv/pub/backup".into();
+            }),
+            ("must be an absolute", |a| {
+                a.home.as_mut().unwrap().folder = "/srv/my files".into()
+            }),
+            ("uid:gid", |a| {
+                a.home.as_mut().unwrap().files_user = "ana".into()
+            }),
+            ("one word before .local", |a| {
+                a.portal_domain = "our.home.local".into()
+            }),
+            ("a domain of your own", |a| {
+                a.home.as_mut().unwrap().reach = Reach::Anywhere
+            }),
+            ("owner's name", |a| {
+                a.home.as_mut().unwrap().owner = Some(Owner {
+                    name: "Ana".into(),
+                    called: "Ana".into(),
+                })
+            }),
+        ];
+        at_home().check().unwrap();
+        for (why, change) in wrong {
+            let mut a = at_home();
+            change(&mut a);
+            let e = a.check().unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        assert_eq!(Answers::from_yaml(&at_home().to_yaml()).unwrap(), at_home());
+        // A company's have no word of it.
+        assert!(!Answers::default().to_yaml().contains("home"));
+    }
+
+    #[test]
+    fn a_home_only_this_machine_reaches_answers_for_no_names() {
+        let mut a = at_home();
+        assert!(a.local_names());
+        a.entry.bind = "127.0.0.1".into();
+        assert!(!a.local_names());
     }
 }

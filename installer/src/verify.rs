@@ -357,9 +357,14 @@ impl Verify<'_> {
     }
 
     /// Whether each name leads to this install, looked up as this machine
-    /// looks up names.
-    pub fn names(&self) -> Check {
+    /// looks up names. None for those that a home answers for itself: this
+    /// machine may not know how to ask for them, though others do, and the
+    /// container that answers looks after itself.
+    pub fn names(&self) -> Option<Check> {
         let a = &self.blueprint.answers;
+        if a.local_names() {
+            return None;
+        }
         let mut wrong = Vec::new();
         for name in self.blueprint.names() {
             let found = self.web.look_up(&name);
@@ -374,7 +379,7 @@ impl Verify<'_> {
                 }
             }
         }
-        Check::new(
+        Some(Check::new(
             "every name leads here",
             match wrong.is_empty() {
                 true => Ok(()),
@@ -384,7 +389,7 @@ impl Verify<'_> {
                     records(self.blueprint)
                 )),
             },
-        )
+        ))
     }
 }
 
@@ -490,7 +495,7 @@ mod tests {
             let v = self.verify();
             v.all(&self.secrets)
                 .into_iter()
-                .chain([v.names()])
+                .chain(v.names())
                 .filter_map(|c| Some((c.what, c.wrong?)))
                 .collect()
         }

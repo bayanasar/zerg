@@ -353,6 +353,7 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut services = Vec::new();
     let mut directories = vec![answers.data_dir.clone(), answers.backup_dir.clone()];
+    directories.extend(answers.home.as_ref().map(|h| h.folder.clone()));
     for s in wanted {
         let data = s
             .keeps_data()

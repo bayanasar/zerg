@@ -188,7 +188,7 @@ fn asking(facts: &Facts, manifest: &Manifest) -> Asking {
         windows: facts.os.family == "windows",
         taken: facts.listening_tcp.clone(),
         image_of: manifest
-            .images_missing(&Answers::default())
+            .images_missing(&manifest.default_answers())
             .next()
             .map(str::to_string),
     }
@@ -198,7 +198,7 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     let before = install::answers(dir)?;
     let known = before.is_some();
     let before = before.unwrap_or_default();
-    let manifest = release::manifest()?;
+    let manifest = release::manifest(before.tier)?;
     let engine = |a: &Answers| Docker::new(dir, &a.project);
     // Nothing is tried on the network until the answers say what the
     // install needs to reach.
@@ -270,7 +270,7 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
         .map(str::to_string)
         .into_iter()
         .collect();
-    let manifest = release::manifest()?;
+    let manifest = release::manifest(answers.tier)?;
     let facts = look(&answers, Some(&engine), &egress);
     let plan = plan::plan(&facts, &answers, &manifest)?;
     eprint!("{}", plan.concerns());
@@ -458,7 +458,8 @@ impl Outside {
             .first_admin
             .as_ref()
             .is_some_and(|a| !a.link_shown);
-        if again && names.wrong.is_none() && !wants_link {
+        let lost = names.is_some_and(|n| n.wrong.is_some());
+        if again && !lost && !wants_link {
             return Ok(());
         }
         let mut n = 0;
@@ -466,7 +467,7 @@ impl Outside {
             n += 1;
             say(&format!("\n{n}. {title}\n{}", indented(text)));
         };
-        if names.wrong.is_some() {
+        if lost {
             step(
                 "Let the other computers find it.",
                 &verify::records(blueprint),
@@ -607,7 +608,7 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
     };
     let mut checks = v.all(&i.secrets);
     if !skip_names {
-        checks.push(v.names());
+        checks.extend(v.names());
     }
     for c in &checks {
         say(&match &c.wrong {
@@ -766,7 +767,7 @@ pub fn restore(args: RestoreArgs, passphrase: &Passphrase) -> Result<u8, String>
         backup_dir: args.backup_dir,
         project: args.project,
         image: args.image,
-        manifest: release::manifest()?,
+        manifest: release::any()?,
     };
     let passphrase = passphrase.known()?;
     if args.list {

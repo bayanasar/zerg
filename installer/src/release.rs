@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! What this program installs. A release lies in a directory of its own,
-//! with this program in `bin/` and the stack manifest beside that, which
-//! names every image, the login's too. Which image each name stands for says
-//! its digest there, or, when the release was loaded from a bundle, the list
-//! of what that held: its signature was checked before any of it was put
-//! there. Any other build goes by the manifest it was built with.
+//! with this program in `bin/` and the stack manifests beside that, one for
+//! each edition, which name every image, the login's and pub's too. Which
+//! image each name stands for says its digest there, or, when the release
+//! was loaded from a bundle, the list of what that held: its signature was
+//! checked before any of it was put there. Any other build goes by the
+//! manifests it was built with.
 
 use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::answers::Tier;
 use crate::manifest::{Bundled, Manifest};
 
-/// The names of the stack manifest and of the list, in a release's directory.
+/// The names of the stack manifests and of the list, in a release's
+/// directory.
 const STACK: &str = "stack.yaml";
+const HOME: &str = "stack-home.yaml";
 const LIST: &str = "bundle.json";
 const FORMAT: &str = "zerg-bundle/1";
 
@@ -53,33 +57,58 @@ impl Part {
     }
 }
 
-/// The manifest that this program goes by.
-pub fn manifest() -> Result<Manifest, String> {
+fn stack(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Base => STACK,
+        Tier::Home => HOME,
+    }
+}
+
+/// The manifest of that edition, which this program goes by.
+pub fn manifest(tier: Tier) -> Result<Manifest, String> {
     // Where it is itself, and not a link to it.
     let program = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| format!("where this program is could not be read: {e}"))?;
-    manifest_of(&program)
+    manifest_of(&program, tier)
 }
 
-fn manifest_of(program: &Path) -> Result<Manifest, String> {
+/// The manifest of whichever edition there is: what they have in common, as
+/// what reads the backups, is the same.
+pub fn any() -> Result<Manifest, String> {
+    manifest(Tier::Base).or_else(|e| manifest(Tier::Home).map_err(|_| e))
+}
+
+fn manifest_of(program: &Path, tier: Tier) -> Result<Manifest, String> {
     let dir = program
         .parent()
         .filter(|bin| bin.ends_with("bin"))
         .and_then(Path::parent)
-        .filter(|dir| dir.join(STACK).exists() || dir.join(LIST).exists());
-    match dir {
-        Some(dir) => loaded(dir),
-        None => Ok(Manifest::base()),
+        .filter(|dir| [STACK, HOME, LIST].iter().any(|f| dir.join(f).exists()));
+    match (dir, tier) {
+        (Some(dir), _) => loaded(dir, tier),
+        (None, Tier::Base) => Ok(Manifest::base()),
+        (None, Tier::Home) => Err("this build has no home edition".into()),
     }
 }
 
 /// The manifest of the release in `dir`, with every image held to be the one
 /// the release was made with.
-fn loaded(dir: &Path) -> Result<Manifest, String> {
+fn loaded(dir: &Path, tier: Tier) -> Result<Manifest, String> {
+    let stack = stack(tier);
     let at = |name: &str, e: String| format!("{}: {e}", dir.join(name).display());
     let read = |name: &str| fs::read_to_string(dir.join(name)).map_err(|e| at(name, e.to_string()));
-    let mut manifest = Manifest::from_yaml(&read(STACK)?).map_err(|e| at(STACK, e))?;
+    if tier == Tier::Home && !dir.join(stack).exists() {
+        let dir = dir.display();
+        return Err(format!(
+            "this release has no home edition: there is no {stack} in {dir}"
+        ));
+    }
+    let mut manifest = Manifest::from_yaml(&read(stack)?).map_err(|e| at(stack, e))?;
+    if manifest.tier != tier.name() {
+        let what = format!("it is of the {} edition", manifest.tier);
+        return Err(at(stack, what));
+    }
     let images = match dir.join(LIST).exists() {
         true => bundled(&read(LIST)?).map_err(|e| at(LIST, e))?,
         false => Vec::new(),
@@ -92,7 +121,7 @@ fn loaded(dir: &Path) -> Result<Manifest, String> {
         c.bundled = images.iter().find(|b| b.named == named).cloned();
         if c.bundled.is_none() && c.digest.is_none() {
             return Err(at(
-                STACK,
+                stack,
                 format!("{named} has no digest, and is not in a {LIST} beside it: this release is not whole"),
             ));
         }
@@ -158,7 +187,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn of_a_release(name: &str) -> Manifest {
-        manifest_of(&release(name).join("bin/zerg")).unwrap()
+        manifest_of(&release(name).join("bin/zerg"), Tier::Base).unwrap()
     }
 
     #[test]
@@ -169,16 +198,17 @@ pub(crate) mod tests {
             m.images_missing(&a).map(String::from).collect()
         };
         assert_eq!(
-            missing(&manifest_of(&dir.join("bin/zerg")).unwrap()),
+            missing(&manifest_of(&dir.join("bin/zerg"), Tier::Base).unwrap()),
             [""; 0]
         );
         assert_eq!(missing(&Manifest::base()), ["lair"]);
         // Any other place has nothing to say.
         for program in ["zerg", "debug/zerg", "elsewhere/bin/zerg"] {
-            let other = manifest_of(&dir.join(program)).unwrap();
+            let other = manifest_of(&dir.join(program), Tier::Base).unwrap();
             assert_eq!(other, Manifest::base(), "{program}");
         }
-        assert_eq!(manifest().unwrap(), Manifest::base());
+        assert_eq!(manifest(Tier::Base).unwrap(), Manifest::base());
+        assert!(manifest(Tier::Home).is_err());
     }
 
     #[test]
@@ -215,7 +245,7 @@ pub(crate) mod tests {
             &format!("tag: \"1.0\"\n        {pin}\n"),
         );
         fs::write(dir.join(STACK), stack).unwrap();
-        let m = manifest_of(&dir.join("bin/zerg")).unwrap();
+        let m = manifest_of(&dir.join("bin/zerg"), Tier::Base).unwrap();
         for (_, c) in m.containers() {
             let image = m.image(c, &Answers::default()).unwrap();
             assert!(image.ends_with(&id("one")), "{image}");
@@ -225,7 +255,7 @@ pub(crate) mod tests {
     #[test]
     fn a_release_that_is_not_whole_is_not_taken_for_another_build() {
         let dir = release("release-broken");
-        let err = || manifest_of(&dir.join("bin/zerg")).unwrap_err();
+        let err = || manifest_of(&dir.join("bin/zerg"), Tier::Base).unwrap_err();
         let list = fs::read_to_string(dir.join(LIST)).unwrap();
         let with = |text: &str| fs::write(dir.join(LIST), text).unwrap();
         with(&list.replace("bundle/1", "bundle/2"));

@@ -57,7 +57,7 @@ const BLOCKED: u8 = 4;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Zerg's installer: it plans, brings up, checks, backs up and restores the base tier on one machine"
+    about = "Zerg's installer: it plans, brings up, checks, backs up and restores an install on one machine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -272,7 +272,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             let facts: Facts =
                 serde_json::from_str(&read(&facts)?).map_err(|e| format!("facts: {e}"))?;
             let answers = Answers::from_yaml(&read(&answers)?)?;
-            let plan = plan::plan(&facts, &answers, &release::manifest()?)?;
+            let plan = plan::plan(&facts, &answers, &release::manifest(answers.tier)?)?;
             emit(out.as_deref(), &plan.to_yaml())?;
             eprint!("{}", plan.summary());
             Ok(if plan.ready { 0 } else { BLOCKED })
@@ -282,11 +282,11 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             answers,
             out,
         } => {
+            let answers = Answers::from_yaml(&read(&answers)?)?;
             let manifest = match manifest {
                 Some(p) => Manifest::from_yaml(&read(&p)?)?,
-                None => release::manifest()?,
+                None => release::manifest(answers.tier)?,
             };
-            let answers = Answers::from_yaml(&read(&answers)?)?;
             let r = render::render_to(&out, &manifest, &answers, Subnet::DEFAULT)?;
             eprintln!(
                 "Rendered {} services ({} containers) into {}: {} files, {} changed, and {} secrets made.\n\
