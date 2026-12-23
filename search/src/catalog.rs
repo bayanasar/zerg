@@ -7,6 +7,12 @@
 //! after, and until the engine has caught up the document counts as
 //! *unsettled*. So a change of permissions takes effect the moment the
 //! service learns of it, however busy the engine is.
+//!
+//! Readers belong to the text they were seen with. When both have changed,
+//! the engine keeps the old text with its old readers until the new text is
+//! written, and meanwhile the document is *stale*: only those whom the old
+//! and the new readers both let in find it. So whoever lost it does so at
+//! once, and whoever gained it never finds what it said before.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,12 +28,15 @@ pub struct Catalog {
     /// Documents, by source, for which the engine may still hold other
     /// readers than the catalog, or passages of a deleted one.
     unsettled: HashMap<DocId, Arc<str>>,
+    /// The readers of a newer text that has not been read yet.
+    stale: HashMap<DocId, Arc<Access>>,
 }
 
 #[derive(Clone)]
 pub struct Entry {
     pub source: Arc<str>,
     pub head: Head,
+    /// Who may read this text. A newer one may have other readers.
     pub access: Arc<Access>,
 }
 
@@ -58,6 +67,7 @@ impl Catalog {
         Catalog {
             documents: documents.collect(),
             unsettled: HashMap::new(),
+            stale: HashMap::new(),
         }
     }
 
@@ -70,7 +80,8 @@ impl Catalog {
     }
 
     /// Takes over what a look at a source found: forgets what is gone, takes
-    /// the readers as they are now, and returns what has to be read.
+    /// the readers as they are now, and returns what has to be read. Readers
+    /// that came with another text wait for it, and until then only narrow.
     pub fn take(&mut self, source: &Arc<str>, items: Vec<Item>) -> Vec<Item> {
         let mut there = HashSet::with_capacity(items.len());
         let mut to_read = Vec::new();
@@ -79,11 +90,19 @@ impl Catalog {
             there.insert(id);
             match self.documents.get_mut(&id) {
                 Some(entry) => {
-                    if entry.access != item.access {
-                        entry.access = item.access.clone();
-                        self.unsettled.insert(id, source.clone());
+                    let changed = entry.head.version != item.version;
+                    // What nobody may read is not read, so there is no text to
+                    // wait for.
+                    if changed && *item.access != Access::default() {
+                        self.stale.insert(id, item.access.clone());
+                    } else {
+                        self.stale.remove(&id);
+                        if entry.access != item.access {
+                            entry.access = item.access.clone();
+                            self.unsettled.insert(id, source.clone());
+                        }
                     }
-                    if entry.head.version != item.version {
+                    if changed {
                         to_read.push(item);
                     }
                 }
@@ -98,6 +117,7 @@ impl Catalog {
             .collect();
         for id in gone {
             self.documents.remove(&id);
+            self.stale.remove(&id);
             self.unsettled.insert(id, source.clone());
         }
         to_read
@@ -113,6 +133,7 @@ impl Catalog {
     /// readers.
     pub fn put(&mut self, id: DocId, entry: Entry) {
         self.unsettled.remove(&id);
+        self.stale.remove(&id);
         self.documents.insert(id, entry);
     }
 
@@ -144,23 +165,25 @@ impl Catalog {
     /// Documents that the engine might still find for these people, or count,
     /// though they may not read them.
     pub fn withheld(&self, who: &Names) -> Vec<DocId> {
-        let may_read = |id: &DocId| {
-            self.documents
-                .get(id)
-                .is_some_and(|e| e.access.lets_in(who))
-        };
-        self.unsettled
-            .keys()
-            .filter(|id| !may_read(id))
+        let behind: HashSet<&DocId> = self.unsettled.keys().chain(self.stale.keys()).collect();
+        behind
+            .into_iter()
+            .filter(|id| !self.lets_in(id, who))
             .copied()
             .collect()
+    }
+
+    fn lets_in(&self, id: &DocId, who: &Names) -> bool {
+        let old = self.documents.get(id).map(|entry| &entry.access);
+        let new = self.stale.get(id);
+        old.is_some_and(|access| access.lets_in(who)) && new.is_none_or(|new| new.lets_in(who))
     }
 
     /// The document a passage is from, if these people may read it and the
     /// passage is still part of it.
     pub fn readable(&self, id: DocId, passage: u32, who: &Names) -> Option<&Entry> {
         let entry = self.documents.get(&id)?;
-        (passage < entry.head.passages && entry.access.lets_in(who)).then_some(entry)
+        (passage < entry.head.passages && self.lets_in(&id, who)).then_some(entry)
     }
 }
 
@@ -264,6 +287,89 @@ mod tests {
         catalog.settled(done.chain(unsettled.gone));
         assert!(catalog.withheld(&staff()).is_empty());
         assert!(catalog.readable(one, 0, &staff()).is_none());
+    }
+
+    #[test]
+    fn new_readers_wait_for_the_text_they_came_with() {
+        let wiki: Arc<str> = "wiki".into();
+        let role = |role: &str| Names::from([Name::new("wiki", "role", role)]);
+        let readers = |roles: &[&str]| {
+            Arc::new(Access {
+                allow: roles.iter().flat_map(|name| role(name)).collect(),
+                ..Access::default()
+            })
+        };
+        let one = DocId::new("wiki", "1");
+        let (_, old) = entry(&wiki, "1", "a");
+        let mut catalog = Catalog::default();
+        catalog.put(
+            one,
+            Entry {
+                access: readers(&["hr", "both"]),
+                ..old.clone()
+            },
+        );
+        let found = |catalog: &Catalog, name: &str| {
+            let shown = catalog.readable(one, 0, &role(name)).is_some();
+            // Withheld by name from exactly those who are not shown it.
+            assert_eq!(catalog.withheld(&role(name)).is_empty(), shown, "{name}");
+            shown
+        };
+
+        // Cleaned, and opened to others.
+        let now = readers(&["staff", "both"]);
+        let to_read = catalog.take(&wiki, vec![item("1", "b", now.clone())]);
+        assert_eq!(to_read.len(), 1);
+        // The engine is not to give the old text the new readers.
+        assert!(catalog.unsettled("wiki").access.is_empty());
+        for (name, finds) in [("hr", false), ("staff", false), ("both", true)] {
+            assert_eq!(found(&catalog, name), finds, "{name}");
+        }
+        // Nor does another look that changes the readers once more.
+        catalog.take(&wiki, vec![item("1", "c", readers(&["staff"]))]);
+        for name in ["hr", "staff", "both"] {
+            assert!(!found(&catalog, name), "{name}");
+        }
+        assert!(catalog.unsettled("wiki").access.is_empty());
+
+        // With the new text they count.
+        let mut new = old;
+        new.head.version = "c".into();
+        new.access = readers(&["staff"]);
+        catalog.put(one, new);
+        assert!(catalog.readable(one, 0, &role("staff")).is_some());
+        assert!(catalog.readable(one, 0, &role("hr")).is_none());
+        assert!(catalog.withheld(&role("hr")).is_empty());
+    }
+
+    #[test]
+    fn a_changed_document_that_nobody_may_read_is_closed_for_good() {
+        let wiki: Arc<str> = "wiki".into();
+        let mut catalog = catalog(&wiki);
+        let one = DocId::new("wiki", "1");
+        let look = |version: &str, access: Arc<Access>| {
+            let same = ["2", "3"].map(|reference| item(reference, "a", open_to_staff()));
+            let mut look = Vec::from(same);
+            look.push(item("1", version, access));
+            look
+        };
+        catalog.take(&wiki, look("b", Arc::default()));
+        assert!(catalog.readable(one, 0, &staff()).is_none());
+        assert_eq!(catalog.withheld(&staff()), [one]);
+        // The engine is told, so its name need not go with every search.
+        assert_eq!(catalog.unsettled("wiki").access.len(), 1);
+        catalog.settled([one]);
+        assert!(catalog.withheld(&staff()).is_empty());
+        // Opened again: not before it has been read.
+        catalog.take(&wiki, look("b", open_to_staff()));
+        assert!(catalog.readable(one, 0, &staff()).is_none());
+        assert_eq!(catalog.withheld(&staff()), [one]);
+        assert!(catalog.unsettled("wiki").access.is_empty());
+        // Deleted before that: nothing of it is left to withhold.
+        let rest = look("b", open_to_staff()).into_iter().take(2);
+        catalog.take(&wiki, rest.collect());
+        catalog.settled([one]);
+        assert!(catalog.withheld(&staff()).is_empty());
     }
 
     #[test]

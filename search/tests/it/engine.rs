@@ -312,6 +312,47 @@ async fn a_lost_permission_counts_before_the_engine_has_caught_up() {
     assert_eq!(many(&world.search(&["hr"], "walrus").await), 41);
 }
 
+/// A text that was cleaned and then opened to others: they never find what it
+/// said before, however long the new text takes to be read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the engine: see README.md"]
+async fn new_readers_do_not_find_the_old_text() {
+    let shelf = Shelf::default();
+    shelf.put("a", "Alpha", "walrus", groups(&["hr", "both"]));
+    shelf.put("b", "Beta", "walrus", groups(&["hr", "staff", "both"]));
+    let mut world = World::start(shelf.clone()).await;
+    world.until_found(&["hr"], "walrus", 2).await;
+
+    world.stop_following().await;
+    shelf.put("a", "Alpha", "otter", groups(&["staff", "both"]));
+    let seen = shelf.look().await.unwrap().items.unwrap();
+    let service = world.service();
+    let name = Arc::from("shelf");
+    service.catalog.write().unwrap().take(&name, seen);
+    for _ in 0..2 {
+        for (who, finds) in [("hr", &["b"][..]), ("staff", &["b"]), ("both", &["a", "b"])] {
+            for (answer, list) in [
+                (world.search(&[who], "walrus").await, "results"),
+                (world.ask(&[who], "walrus").await, "passages"),
+            ] {
+                let mut found = urls(&answer, list);
+                found.sort();
+                assert_eq!(found, finds, "{who}: {answer:#}");
+            }
+        }
+        // The engine is told what it is to be told before the text is read.
+        let until = Instant::now() + Duration::from_secs(60);
+        assert!(service.settle("shelf", until).await.unwrap());
+    }
+
+    world.restart().await;
+    world.until_found(&["staff"], "otter", 1).await;
+    for who in ["hr", "staff", "both"] {
+        world.until_found(&[who], "walrus", 1).await;
+    }
+    world.until_found(&["hr"], "otter", 0).await;
+}
+
 /// After a change to very many documents the engine is not told their names
 /// with every search: the second look at the results alone keeps them out.
 #[tokio::test(flavor = "multi_thread")]

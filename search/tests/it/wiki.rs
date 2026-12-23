@@ -44,7 +44,11 @@ struct Wiki {
     /// How long it takes to say who may read something.
     slow: Duration,
     asked: Vec<String>,
+    /// Happens as soon as something with this path has been answered.
+    meanwhile: Option<(String, Change)>,
 }
+
+type Change = Box<dyn FnOnce(&mut Wiki) + Send>;
 
 impl Wiki {
     fn event(&mut self, kind: &str, on: Option<(&str, u64)>, user: u64) {
@@ -181,6 +185,10 @@ async fn serve(State(wiki): State<Shared>, uri: Uri, headers: HeaderMap) -> Resp
             Err(status) => StatusCode::from_u16(status).unwrap().into_response(),
         }
     };
+    let path = uri.path().strip_prefix("/api/").unwrap();
+    if let Some((_, change)) = wiki.meanwhile.take_if(|(after, _)| after == path) {
+        change(&mut wiki);
+    }
     if answer.status() == StatusCode::TOO_MANY_REQUESTS {
         answer
             .headers_mut()
@@ -517,6 +525,41 @@ async fn what_the_log_does_not_say_is_found_all_the_same() {
         wiki.events.pop();
     });
     look_until(&wiki, 60, "ada", &["2", "3"]).await;
+}
+
+/// A page and its permissions can change together. Neither the old text with
+/// the new readers nor the new text with the old ones is ever handed over.
+#[tokio::test]
+async fn a_page_and_its_readers_are_from_one_moment() {
+    let here = start().await;
+    let wiki = here.connect(None);
+    let first = look(&wiki).await.items.unwrap();
+    assert_eq!(sees(&wiki, &first, "ada"), ["1", "2", "3"]);
+    // Edited since the look, perhaps for other readers.
+    here.change(|wiki| wiki.page(3, 2, 0, "<p>three, and a secret</p>"));
+    assert!(wiki.read(&first[2]).await.unwrap().is_none());
+    let items = look(&wiki).await.items.unwrap();
+    assert!(wiki.read(&items[2]).await.unwrap().is_some());
+
+    // Between the listing and the permissions, page 1 is cleaned and opened.
+    here.change(|wiki| {
+        wiki.rule(("page", 2), &[], None);
+        wiki.rule(("page", 1), &[], None);
+        let change: Change = Box::new(|wiki| {
+            wiki.page(1, 1, 0, "<p>cleaned</p>");
+            wiki.rule(("page", 1), &[(3, true)], None);
+        });
+        wiki.meanwhile = Some(("pages".into(), change));
+    });
+    let during = look(&wiki).await.items.unwrap();
+    assert_eq!(version(&during, "1"), version(&items, "1"));
+    // Until the next look nobody finds it, whichever text is there.
+    assert_eq!(sees(&wiki, &during, "bo"), [""; 0]);
+    assert_eq!(sees(&wiki, &during, "ada"), ["2", "3"]);
+    let after = look(&wiki).await.items.unwrap();
+    assert_ne!(version(&after, "1"), version(&items, "1"));
+    assert_eq!(sees(&wiki, &after, "bo"), ["1"]);
+    assert_eq!(sees(&wiki, &after, "ada"), ["1", "2", "3"]);
 }
 
 #[tokio::test]

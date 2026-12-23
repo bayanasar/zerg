@@ -178,11 +178,62 @@ impl S3 {
         Some(link.replace("{key}", &utf8_percent_encode(key, ESCAPED).to_string()))
     }
 
-    /// The object in a file without a name, or `None` if it is gone.
+    /// Every file with its readers by these rules.
+    async fn items(&self, readers: &[(String, Arc<Access>)]) -> Result<Vec<Item>, SourceError> {
+        let nobody = Arc::new(Access::default());
+        let mut items = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+            if !self.prefix.is_empty() {
+                list.with_prefix(self.prefix.as_str());
+            }
+            if let Some(next) = &next {
+                list.with_continuation_token(next.as_str());
+            }
+            let answer = self.http.get(list.sign(SIGNED_FOR)).send().await;
+            let response = answer.map_err(|error| unreachable("listing the bucket", error))?;
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(SourceError::Down(format!("listing the bucket: {status}")));
+            }
+            let text = response.text().await;
+            let text = text.map_err(|error| unreachable("listing the bucket", error))?;
+            let page = ListObjectsV2::parse_response(&text)
+                .map_err(|error| SourceError::Down(format!("listing the bucket: {error}")))?;
+            for object in page.contents {
+                if is_litter(&object.key) || !has_address(&self.bucket, &object.key) {
+                    continue;
+                }
+                let modified = object.last_modified.unwrap_or_default();
+                let size = object.size.unwrap_or(0);
+                let rule = readers
+                    .iter()
+                    .find(|(prefix, _)| object.key.starts_with(prefix));
+                items.push(Item {
+                    version: format!(
+                        "{}{size}/{modified}",
+                        version_of(object.etag.unwrap_or_default().as_bytes())
+                    ),
+                    updated_at: modified.parse().ok(),
+                    access: rule.map_or(&nobody, |(_, access)| access).clone(),
+                    reference: object.key,
+                });
+            }
+            next = page.next_continuation_token;
+            if next.is_none() {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// The object in a file without a name, or `None` if it is gone or no
+    /// longer the one that was listed: that one's readers may be others.
     async fn fetch(
         &self,
-        key: &str,
+        item: &Item,
     ) -> Result<Option<Result<std::fs::File, Problem>>, SourceError> {
+        let key = &item.reference;
         let url = self
             .bucket
             .get_object(Some(&self.credentials), key)
@@ -196,6 +247,11 @@ impl S3 {
                 return Err(SourceError::Document(format!("reading a file: {status}")));
             }
             status => return Err(SourceError::Down(format!("reading a file: {status}"))),
+        }
+        let tag = response.headers().get(reqwest::header::ETAG);
+        if tag.is_some_and(|tag| !item.version.starts_with(&version_of(tag.as_bytes()))) {
+            tracing::warn!(source = %self.name, document = key, "changed since it was listed");
+            return Ok(None);
         }
         let mut file = tempfile::tempfile()
             .map_err(|error| SourceError::Down(format!("no room for a file: {error}")))?;
@@ -231,6 +287,13 @@ fn has_address(bucket: &Bucket, key: &str) -> bool {
     !key.is_empty() && own == expected
 }
 
+/// How the version of an object with this tag begins. The tag's quotes are
+/// there or not, depending on who writes them.
+fn version_of(tag: &[u8]) -> String {
+    let tag = String::from_utf8_lossy(tag);
+    format!("{}/", tag.trim_start_matches("W/").trim_matches('"'))
+}
+
 /// Leftovers that programs drop beside documents.
 fn is_litter(key: &str) -> bool {
     let name = S3::title(key);
@@ -240,52 +303,21 @@ fn is_litter(key: &str) -> bool {
 #[async_trait]
 impl Source for S3 {
     async fn look(&self) -> Result<Look, SourceError> {
-        let readers = self.readers().await?;
-        let nobody = Arc::new(Access::default());
-        let mut items = Vec::new();
-        let mut next: Option<String> = None;
-        loop {
-            let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-            if !self.prefix.is_empty() {
-                list.with_prefix(self.prefix.as_str());
-            }
-            if let Some(next) = &next {
-                list.with_continuation_token(next.as_str());
-            }
-            let answer = self.http.get(list.sign(SIGNED_FOR)).send().await;
-            let response = answer.map_err(|error| unreachable("listing the bucket", error))?;
-            if !response.status().is_success() {
-                let status = response.status();
-                return Err(SourceError::Down(format!("listing the bucket: {status}")));
-            }
-            let text = response.text().await;
-            let text = text.map_err(|error| unreachable("listing the bucket", error))?;
-            let page = ListObjectsV2::parse_response(&text)
-                .map_err(|error| SourceError::Down(format!("listing the bucket: {error}")))?;
-            for object in page.contents {
-                if is_litter(&object.key) || !has_address(&self.bucket, &object.key) {
-                    continue;
-                }
-                let modified = object.last_modified.unwrap_or_default();
-                let size = object.size.unwrap_or(0);
-                let rule = readers
-                    .iter()
-                    .find(|(prefix, _)| object.key.starts_with(prefix));
-                items.push(Item {
-                    version: format!("{}/{size}/{modified}", object.etag.unwrap_or_default()),
-                    updated_at: modified.parse().ok(),
-                    access: rule.map_or(&nobody, |(_, access)| access).clone(),
-                    reference: object.key,
-                });
-            }
-            next = page.next_continuation_token;
-            if next.is_none() {
+        // The rules must be the same before and after the listing. If they are
+        // not, a file and its rule may both have changed in between, and which
+        // rule was meant for which file cannot be told.
+        for _ in 0..3 {
+            let readers = self.readers().await?;
+            let items = self.items(&readers).await?;
+            if self.readers().await? == readers {
                 return Ok(Look {
                     items: Some(items),
                     note: None,
                 });
             }
         }
+        let path = self.readers_file.display();
+        Err(SourceError::Down(format!("{path}: it keeps changing")))
     }
 
     async fn read(&self, item: &Item) -> Result<Option<Document>, SourceError> {
@@ -307,7 +339,7 @@ impl Source for S3 {
         let Some(kind) = Kind::of(key) else {
             return Ok(Some(document));
         };
-        let file = match self.fetch(key).await? {
+        let file = match self.fetch(item).await? {
             None => return Ok(None),
             Some(Err(problem)) => {
                 document.problem = Some(problem);

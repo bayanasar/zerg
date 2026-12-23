@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{StatusCode, Uri};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -30,6 +30,15 @@ struct Store {
     failing: BTreeMap<String, u16>,
     /// Objects on one page of the listing.
     page: usize,
+    /// Written to these files while the next listings are read, one each.
+    meanwhile: Vec<(PathBuf, String)>,
+}
+
+fn tag(bytes: &[u8]) -> String {
+    let sum = bytes
+        .iter()
+        .fold(0_u64, |sum, byte| (sum * 31 + u64::from(*byte)) % (1 << 40));
+    format!("\"{sum}\"")
 }
 
 /// A key as stores write it into a listing when asked for `encoding-type=url`.
@@ -45,7 +54,7 @@ fn encoded(key: &str) -> String {
 }
 
 async fn serve(State(store): State<Shared>, uri: Uri) -> Response {
-    let store = store.lock().unwrap();
+    let mut store = store.lock().unwrap();
     let decode = |text: &str| percent_decode_str(text).decode_utf8().unwrap().into_owned();
     let parameters: BTreeMap<String, String> = uri
         .query()
@@ -64,9 +73,12 @@ async fn serve(State(store): State<Shared>, uri: Uri) -> Response {
     }
     if !key.is_empty() {
         return match store.objects.get(&key) {
-            Some(bytes) => bytes.clone().into_response(),
+            Some(bytes) => ([(header::ETAG, tag(bytes))], bytes.clone()).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+    }
+    if let Some((path, text)) = store.meanwhile.pop() {
+        std::fs::write(path, text).unwrap();
     }
     let prefix = parameters.get("prefix").cloned().unwrap_or_default();
     let after = parameters
@@ -80,12 +92,10 @@ async fn serve(State(store): State<Shared>, uri: Uri) -> Response {
         .collect();
     let mut list = String::new();
     for (key, bytes) in rest.iter().take(store.page) {
-        let sum = bytes
-            .iter()
-            .fold(0_u64, |sum, byte| (sum * 31 + u64::from(*byte)) % (1 << 40));
         list += &format!(
-            "<Contents><Key>{}</Key><ETag>\"{sum}\"</ETag><Size>{}</Size><LastModified>2026-12-01T00:00:00.000Z</LastModified></Contents>",
+            "<Contents><Key>{}</Key><ETag>{}</ETag><Size>{}</Size><LastModified>2026-12-01T00:00:00.000Z</LastModified></Contents>",
             encoded(key),
+            tag(bytes),
             bytes.len()
         );
     }
@@ -311,6 +321,44 @@ async fn files_are_read_and_changes_noticed() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// A file and its rule can change together. Neither the old text with the new
+/// rule nor the new text with the old rule is ever handed over.
+#[tokio::test]
+async fn a_file_and_its_rule_are_from_one_moment() {
+    let here = start(&[("handbook/plan.md", b"for all")]).await;
+    let files = here.connect();
+    let items = look(&files).await;
+    // Replaced since the look, perhaps for other readers.
+    let secret = b"for some".to_vec();
+    let replace = |bytes: Vec<u8>| {
+        let mut store = here.store.lock().unwrap();
+        store.objects.insert("handbook/plan.md".into(), bytes)
+    };
+    replace(secret);
+    let read_now = read(&files, &items, "handbook/plan.md").await;
+    assert!(read_now.unwrap().is_none());
+    let items = look(&files).await;
+    let read_now = read(&files, &items, "handbook/plan.md").await;
+    assert!(read_now.unwrap().is_some());
+
+    // The rules change while the bucket is listed: it is listed again.
+    let closed = "rules:\n- prefix: handbook/\n  groups: [hr]\n";
+    let meanwhile = |text: &str| {
+        let mut store = here.store.lock().unwrap();
+        store.meanwhile.push((here.readers().into(), text.into()));
+    };
+    meanwhile(closed);
+    let items = look(&files).await;
+    assert_eq!(sees(&files, &items, &["staff"]), [""; 0]);
+    assert_eq!(sees(&files, &items, &["hr"]), ["handbook/plan.md"]);
+    // But not for ever.
+    for text in [READERS, closed, READERS] {
+        meanwhile(text);
+    }
+    let error = within(30, files.look()).await.err().unwrap();
+    assert!(matches!(error, SourceError::Down(_)), "{error}");
 }
 
 #[tokio::test]

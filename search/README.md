@@ -100,9 +100,16 @@ more than a thousand documents only the last of the three knows of it, until
 the engine has caught up, which takes it a minute or two: such a document is not
 shown, but there can be fewer results than there should be.)
 
+A text and its readers go together. When both have changed, the new readers
+count once the new text has been read; until then the old one is found only by
+those who may read both. So what was taken out of a document before it was
+opened to more people is not found by them, and who is no longer let in stops
+finding it at once.
+
 **When permissions cannot be read**, the document is hidden:
 
-- of one page: that page, until they can be;
+- of one page: that page, until they can be. The same goes for a page that is
+  edited at the moment the wiki is asked, until it is asked again;
 - of a source as a whole, because the wiki, the bucket or the rules file
   cannot be read: after `hide_after_seconds` nothing of that source is
   found, and answers name it in `unavailable`.

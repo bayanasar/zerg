@@ -4,9 +4,10 @@
 //! Each source is followed by one task, which does one thing after another:
 //! it looks at the source, tells the engine of other readers and of what is
 //! gone, and until the next look is due it reads documents that are new or
-//! changed. Because looks and reads never overlap, a document is always
-//! written with the readers of a look that came before it was read, and a
-//! change after that is seen by the next look.
+//! changed. A text and its readers go together: a document is written with the
+//! readers of the look that found this version of it, and a source does not
+//! hand over a version that is newer than the look. What changes after a look
+//! is seen by the next.
 
 use std::collections::hash_map::Entry::Occupied;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -238,7 +239,7 @@ async fn read(service: &Service, followed: &Followed, work: &mut Work, until: In
                     work.pauses.remove(&item.reference);
                     read.push((item, id, entry));
                 }
-                // The next look will say so too.
+                // Gone, or changed again. The next look will say so too.
                 Ok(None) => {}
                 Err(SourceError::Later) => {
                     work.to_read.push_back(item);

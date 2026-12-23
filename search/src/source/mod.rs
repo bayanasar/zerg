@@ -72,10 +72,13 @@ pub enum SourceError {
 pub trait Source: Send + Sync {
     /// Looks at the source again. The look must end with the readers of every
     /// document known as they were when it began or later: how long ago that
-    /// was decides whether the source can still be searched.
+    /// was decides whether the source can still be searched. The readers and
+    /// the version of a document must be from one moment: old readers with a
+    /// newer text, or the other way round, would show it to the wrong people.
     async fn look(&self) -> Result<Look, SourceError>;
 
-    /// Reads a document. `None`: it is gone.
+    /// Reads a document, in the version of the item. `None`: it is gone, or
+    /// another by now, which the next look will say.
     async fn read(&self, item: &Item) -> Result<Option<Document>, SourceError>;
 
     /// The names this person is let in by here, from what the last look saw.

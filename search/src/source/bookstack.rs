@@ -14,7 +14,9 @@
 //! the permissions of a few books and pages that have waited longest.
 //!
 //! Permissions that are not known, not yet or because reading them failed,
-//! let nobody in.
+//! let nobody in. Nor does a page that was edited during a look: its text and
+//! its permissions may have changed together, and the look may have seen one
+//! as it was before and the other as it is now.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +186,7 @@ struct ListedPage {
 #[derive(Deserialize)]
 struct Content {
     name: String,
+    updated_at: String,
     raw_html: String,
     #[serde(default)]
     draft: bool,
@@ -382,6 +385,18 @@ impl BookStack {
             (event.id, &event.kind, &event.created_at) == (last.id, &last.kind, &last.created_at)
         });
         Ok(same.then(|| events.split_off(1)))
+    }
+
+    /// The pages edited after what the mirror takes into account.
+    async fn edited_since(&self, mirror: &Mirror) -> Result<Vec<u64>, SourceError> {
+        let events = match &mirror.last {
+            Some(last) => self.events(last).await?,
+            None => Some(self.list("audit-log", None).await?),
+        };
+        let events = events.ok_or_else(|| {
+            SourceError::Down("the audit log was replaced during the look".into())
+        })?;
+        Ok(read_events(&events).pages.into_keys().collect())
     }
 
     async fn rules(&self, entity: Entity) -> Result<Option<Rules>, SourceError> {
@@ -849,6 +864,13 @@ impl Source for BookStack {
                     &state.mirror.chapters,
                     &state.mirror.pages,
                 );
+        if changed {
+            for id in self.edited_since(&mirror).await? {
+                if let Some(page) = mirror.pages.get_mut(&id) {
+                    page.rules = None;
+                }
+            }
+        }
         let items = changed.then(|| mirror.items(&self.name));
         state.unkept |= mirror != state.mirror;
         let mut note = None;
@@ -877,6 +899,8 @@ impl Source for BookStack {
             return Err(SourceError::Later);
         }
         let page: Option<Content> = self.get(&format!("pages/{}", item.reference)).await?;
+        // Edited since the look, for readers that may be others.
+        let page = page.filter(|page| page.updated_at.parse().ok() == item.updated_at);
         Ok(page.filter(|page| !page.draft).map(|page| Document {
             title: page.name,
             url: Some(format!("{}/link/{}", self.public_url, item.reference)),
