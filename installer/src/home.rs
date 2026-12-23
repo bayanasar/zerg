@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(runs("setup"), SETUP.map(String::from));
         assert_eq!(
             begun().1.first(),
-            ["gateway", "dot", "files", "follower"],
+            ["gateway", "dot", "files", "library", "follower"],
             "and nothing else waits for a ticket"
         );
     }
@@ -468,11 +468,12 @@ mod tests {
             [
                 "dot /data/state/gateway.ticket",
                 "files /data/state/own/gateway.ticket",
+                "library /state/gateway.ticket",
                 "follower /state/own/home.ticket"
             ]
         );
         assert!(
-            log[4].ends_with("pair service follower --app pub/on_channel --app pub/channels --app pub/versions --app pub/manifest --app pub/get"),
+            log[6].ends_with("pair service follower --app pub/on_channel --app pub/channels --app pub/versions --app pub/manifest --app pub/get"),
             "{log:#?}"
         );
         assert!(!log.iter().any(|l| l.contains("secret")), "{log:#?}");
@@ -491,20 +492,25 @@ mod tests {
     fn they_are_let_in_again_where_the_gateway_is_elsewhere() {
         let (engine, home) = begun();
         home.let_in(&engine, Subnet::DEFAULT, None, &quiet).unwrap();
-        // What setup did when the depot was added.
+        // What setup did when the depot was added, and the drive was not.
         let depot = ("files".to_string(), "/data/state/depot/gateway".to_string());
         engine.world().home.files.insert(depot);
         engine.log();
         home.let_in(&engine, elsewhere(), Some(Subnet::DEFAULT), &quiet)
             .unwrap();
         let log = engine.log();
-        assert_eq!(left(&log).len(), 4, "{log:#?}");
+        assert_eq!(left(&log).len(), 5, "{log:#?}");
         assert!(left(&log).contains(&"files /data/state/depot/gateway.ticket".into()));
         // They look for a ticket when they start.
         let restarted: Vec<_> = log.iter().filter(|l| l.starts_with("restart ")).collect();
         assert_eq!(
             restarted,
-            ["restart dot", "restart files", "restart follower"]
+            [
+                "restart dot",
+                "restart files",
+                "restart library",
+                "restart follower"
+            ]
         );
     }
 

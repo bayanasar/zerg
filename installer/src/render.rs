@@ -1659,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_beside_the_files_sees_them_and_they_have_to_be_there() {
+    fn who_sees_the_files_is_said_and_they_have_to_be_there() {
         let (m, mut a) = (Manifest::home(), home_answers());
         a.home.as_mut().unwrap().folder = "/mnt/it's/pub".into();
         a.home.as_mut().unwrap().files_user = "1234:1235".into();
@@ -1669,8 +1669,20 @@ mod tests {
                 serde_norway::to_string(c.get("volumes").unwrap_or(&serde_norway::Value::Null))
                     .unwrap();
             let sees = mounts.contains("/mnt/it's");
-            let may = ["files", PREPARE].contains(&name.as_str().unwrap());
-            assert_eq!(sees, may, "{name:?}: {mounts}");
+            let name = name.as_str().unwrap();
+            let reads = ["kavita", "library"].contains(&name);
+            let may = reads || ["files", PREPARE].contains(&name);
+            assert_eq!(sees, may, "{name}: {mounts}");
+            if reads {
+                let folder = c["volumes"].as_sequence().unwrap().last().unwrap();
+                assert_eq!(folder["source"], "/mnt/it's/pub", "{name}");
+                assert_eq!(folder["read_only"], true, "{name}");
+                assert_eq!(c["user"], "1234:1235", "{name}");
+                // Nor could it send any of it out of the machine.
+                let networks = c["networks"].as_mapping().unwrap();
+                assert!(networks.keys().all(|n| n == INTERNAL), "{name}");
+                assert!(c.get("ports").is_none(), "{name}");
+            }
         }
         let files = &services["files"];
         assert_eq!(files["user"], "1234:1235");
@@ -1695,6 +1707,8 @@ mod tests {
             "page/www",
             "backup/state",
             "household/dot/state/chat.sqlite-wal",
+            "library/kavita/kavita.db",
+            "files/beside/program",
         ] {
             assert!(
                 left_out.lines().any(|l| l == format!("/data/{path}")),
@@ -1705,7 +1719,11 @@ mod tests {
             "gateway",
             "setup",
             "dumps",
-            "beside",
+            "beside\n",
+            "beside/state",
+            "kavita\n",
+            "kavita/covers",
+            "bridge\n",
             "/dot/state\n",
             "ca/certs",
         ] {

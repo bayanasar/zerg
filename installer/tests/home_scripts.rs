@@ -55,7 +55,14 @@ impl Home {
     fn new(name: &str) -> Home {
         let root = std::env::temp_dir().join(format!("zerg-home-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for dir in ["bin", "data", "dumps", "household/state", "state/own"] {
+        for dir in [
+            "bin",
+            "data",
+            "dumps",
+            "from/state",
+            "kavita/config",
+            "state/own",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let h = Home(root);
@@ -63,6 +70,8 @@ impl Home {
             ("kuri-dot", PROGRAM),
             ("kuri-pub-files", PROGRAM),
             ("kuri-pub-follow", PROGRAM),
+            ("kuri-pub-library", PROGRAM),
+            ("entrypoint.sh", PROGRAM),
             ("sqlite3", SQLITE3),
         ] {
             let path = h.0.join("bin").join(name);
@@ -84,29 +93,33 @@ impl Home {
     fn start(&self, script: &str) -> Running {
         let text = self.read(&format!("rendered/config/{script}"));
         assert!(!text.is_empty(), "{script}");
-        let moved = [
-            "/data/",
-            "/household/",
-            "/state/",
-            "/dumps",
-            "/pages/version",
-        ]
-        .iter()
-        .fold(text, |s, dir| s.replace(dir, &format!("@HERE@{dir}")))
-        // Not the part of a path that was moved already.
-        .replace("/data@HERE@", "/data")
-        .replace("/household@HERE@", "/household")
-        .replace("@HERE@", &self.0.to_string_lossy());
+        let moved = ["/data/", "/state/", "/dumps", "/kavita\n", "/pages/version"]
+            .iter()
+            .fold(text, |s, dir| s.replace(dir, &format!("@HERE@{dir}")))
+            // Not the part of a path that was moved already.
+            .replace("/data@HERE@", "/data")
+            .replace("/usr/local/bin/", "@HERE@/bin/")
+            .replace("/entrypoint.sh", "@HERE@/bin/entrypoint.sh")
+            .replace("/zerg/files.toml", "@HERE@/files.toml")
+            .replace("@HERE@", &self.0.to_string_lossy());
         self.write("script", &moved);
         let path = std::env::var("PATH").unwrap();
         let child = Command::new("sh")
             .arg(self.0.join("script"))
             .env("PATH", format!("{}:{path}", self.0.join("bin").display()))
             .env("T", &self.0)
+            .env("FROM", self.from())
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
         Running(child)
+    }
+
+    /// What a dump copies from: a database of each kind of name.
+    fn from(&self) -> String {
+        let from = self.0.join("from");
+        let from = from.display();
+        format!("{from}/state/household.sqlite {from}/kavita.db")
     }
 
     fn write(&self, name: &str, text: &str) {
@@ -135,11 +148,13 @@ fn a_program_starts_once_it_has_a_ticket_or_was_let_in() {
             "gateway",
         ),
         ("follower/start.sh", "state/own", "home.ticket", "home"),
+        ("library/start.sh", "state", "gateway.ticket", "gateway"),
     ] {
         for has in [ticket, kept] {
             let name = script.replace('/', "-");
             let h = Home::new(&format!("{name}-{has}"));
             h.write("pages/version", "1.0-abc\n");
+            h.write("files.toml", "");
             let mut run = h.start(script);
             // The one beside the files asks two other things first.
             until(script, || {
@@ -163,19 +178,28 @@ fn a_program_starts_once_it_has_a_ticket_or_was_let_in() {
 fn the_page_of_the_release_is_published_before_the_depot_runs() {
     let h = Home::new("publish");
     h.write("pages/version", "1.0-abc\n");
+    h.write("files.toml", "of this release");
+    // Of the one before.
+    h.write("data/program/files.toml", "of an older one");
     h.write("data/state/own/gateway", "in");
     let mut run = h.start("files/start.sh");
     until("it runs", || run.0.try_wait().unwrap().is_some());
     let log = h.read("log");
     let asked: Vec<&str> = log.lines().collect();
+    let file = h.0.join("data/program/files.toml");
+    let file = file.display();
     assert_eq!(
         asked,
         [
-            "kuri-pub-files prepare /zerg/files.toml",
-            "kuri-pub-files publish /zerg/files.toml app kuri-pub 1.0-abc /pages/source /pages/app stable",
-            "kuri-pub-files /zerg/files.toml",
+            format!("kuri-pub-files prepare {file}"),
+            format!("kuri-pub-files publish {file} app kuri-pub 1.0-abc /pages/source /pages/app stable"),
+            format!("kuri-pub-files {file}"),
         ]
     );
+    // It runs from beside its state, or the drive could share nothing.
+    assert_eq!(h.read("data/program/files.toml"), "of this release");
+    assert_eq!(h.read("data/program/kuri-pub-files"), PROGRAM);
+    assert!(!h.has("data/program/new"));
 }
 
 #[test]
@@ -200,24 +224,42 @@ fn a_household_is_filled_from_its_copy_only_where_it_has_none() {
 }
 
 #[test]
+fn the_library_is_filled_from_its_copy_only_where_it_has_none() {
+    for there in [false, true] {
+        let h = Home::new(&format!("books-{there}"));
+        h.write("dumps/kavita.sqlite", "what was read");
+        // Cut off while it was filled.
+        h.write("kavita/config/kavita.db.part", "what w");
+        if there {
+            h.write("kavita/config/kavita.db", "what was read since");
+        }
+        let mut run = h.start("kavita/start.sh");
+        until("it runs", || run.0.try_wait().unwrap().is_some());
+        assert_eq!(h.read("log"), "entrypoint.sh \n");
+        let holds = ["what was read", "what was read since"][usize::from(there)];
+        assert_eq!(h.read("kavita/config/kavita.db"), holds);
+    }
+}
+
+#[test]
 fn both_databases_are_copied_whole_or_the_backup_is_told() {
     let h = Home::new("dump");
-    h.write("household/state/household.sqlite", "who is in it");
-    h.write("household/state/chat.sqlite", "what is said");
+    h.write("from/state/household.sqlite", "who is in it");
+    h.write("from/kavita.db", "what is read");
     let _run = h.start("dot-dump/dump.sh");
     h.write("dumps/ask", "");
     until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
     assert_eq!(h.read("dumps/household.sqlite"), "who is in it");
-    assert_eq!(h.read("dumps/chat.sqlite"), "what is said");
+    assert_eq!(h.read("dumps/kavita.sqlite"), "what is read");
     assert!(!h.has("dumps/wrong"));
     // One is broken: what was copied before does not pass for it.
-    h.write("household/state/chat.sqlite", "torn");
+    h.write("from/kavita.db", "torn");
     h.write("dumps/ask", "");
     until("it answers", || !h.has("dumps/ask") && h.has("dumps/wrong"));
     assert!(!h.has("dumps/done"));
-    assert!(!h.has("dumps/chat.sqlite") && !h.has("dumps/chat.part"));
+    assert!(!h.has("dumps/kavita.sqlite") && !h.has("dumps/kavita.part"));
     // And one that is not there is not a copy of nothing.
-    fs::remove_file(h.0.join("household/state/household.sqlite")).unwrap();
+    fs::remove_file(h.0.join("from/state/household.sqlite")).unwrap();
     h.write("dumps/ask", "");
     until("it answers", || !h.has("dumps/ask") && h.has("dumps/wrong"));
     assert!(!h.has("dumps/household.sqlite"));

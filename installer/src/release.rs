@@ -229,11 +229,20 @@ pub(crate) mod tests {
             "kind": "image", "name": "registry.example/pub", "version": "1.0",
             "digest": id("pub"), "image": {"config": id("the config of pub")},
         });
+        let kavita = json!({
+            "kind": "image", "name": "docker.io/jvmilazz0/kavita", "version": "0.9.1",
+            "digest": id("kavita"), "image": {"config": id("the config of kavita")},
+        });
         // Everything else a home runs is in the base tier's list already.
-        let e = manifest_of(&program, Tier::Home).unwrap_err();
-        assert!(e.contains("registry.example/pub:1.0 has no digest"), "{e}");
-        list["parts"].as_array_mut().unwrap().push(pubs);
-        fs::write(dir.join(LIST), list.to_string()).unwrap();
+        for (part, missing) in [
+            (pubs, "registry.example/pub:1.0 has no digest"),
+            (kavita, "docker.io/jvmilazz0/kavita:0.9.1 has no digest"),
+        ] {
+            let e = manifest_of(&program, Tier::Home).unwrap_err();
+            assert!(e.contains(missing), "{e}");
+            list["parts"].as_array_mut().unwrap().push(part);
+            fs::write(dir.join(LIST), list.to_string()).unwrap();
+        }
         let m = manifest_of(&program, Tier::Home).unwrap();
         assert_eq!(m.images_missing(&Answers::of(Tier::Home)).count(), 0);
         assert_eq!(

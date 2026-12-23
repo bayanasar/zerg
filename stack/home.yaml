@@ -18,8 +18,10 @@
 # writes nowhere else. The programs keep where the gateway is, so it has an
 # address of its own on the internal network.
 #
-# Other programs of pub, such as the library, the drive and the assistant,
-# are added by an owner later, on the setup page. A name is kept for the
+# The library and the drive are given to nobody at first: an owner adds them
+# on the setup page. The library runs from the start, since nothing there
+# could start a container, and the program beside the files starts the drive.
+# The assistant cannot be added yet. A name is kept for the
 # page that shows a change before it is made, `preview`, and nothing is
 # served there yet: a server in its place would show anyone what was meant
 # for one person.
@@ -216,7 +218,7 @@ services:
           setup.toml: |
             state = "/state/setup"
             gateway = "/gateway/gateway"
-            files = ["pub"]
+            files = ["pub", "drive"]
 
             [pages]
             setup = ["{{url:setup}}"]
@@ -307,10 +309,13 @@ services:
         depends_on: [gateway]
 
   # ----------------------------------------------------------------- files
-  # What runs beside the household's files. It has the folder the owner chose,
+  # What runs beside the household's files, and changes them: the depot, and
+  # the drive once an owner has added it. It has the folder the owner chose,
   # and sees nothing else of the machine.
   - name: files
     component: kuri-pub-files
+    # It came with the release.
+    not_backed_up: [beside/program]
     containers:
       - name: files
         image_of: gateway
@@ -324,18 +329,30 @@ services:
             [depot]
             store = "/files/store"
             share = "/files/delivered"
+
+            [drive]
+            roots = ["/files"]
           start.sh: |
             set -eu
-            kuri-pub-files prepare /zerg/files.toml
+            # The drive shares nothing that it cannot tell from the program
+            # and its file, and what is on an image's disk it can tell from
+            # nothing. So both run from beside their state.
+            mkdir -p /data/program
+            for file in /usr/local/bin/kuri-pub-files /zerg/files.toml; do
+              cp "$file" /data/program/new
+              mv /data/program/new "/data/program/${file##*/}"
+            done
+            PATH=/data/program:$PATH
+            kuri-pub-files prepare /data/program/files.toml
             # The page of this release. The channel is pointed to it only if
             # it points to none yet: after that, an owner moves it.
-            kuri-pub-files publish /zerg/files.toml app kuri-pub "$(cat /pages/version)" \
+            kuri-pub-files publish /data/program/files.toml app kuri-pub "$(cat /pages/version)" \
               /pages/source /pages/app stable
             trap 'exit 0' TERM INT
             until [ -s /data/state/own/gateway ] || [ -s /data/state/own/gateway.ticket ]; do
               sleep 1 & wait $!
             done
-            exec kuri-pub-files /zerg/files.toml
+            exec kuri-pub-files /data/program/files.toml
         entrypoint: [sh, /zerg/start.sh]
         mounts:
           - { file: files.toml, at: /zerg/files.toml }
@@ -346,14 +363,104 @@ services:
           - as: [back-end]
             ticket: /data/state/own/gateway.ticket
             kept: /data/state/own/gateway
-          # Setup lets the depot in when it is added. It is let in again
-          # here where the gateway is not where it was.
+          # Setup lets the depot and the drive in when they are added. They
+          # are let in again here where the gateway is not where it was.
           - as: [back-end]
             ticket: /data/state/depot/gateway.ticket
             kept: /data/state/depot/gateway
             by_setup: true
+          - as: [back-end]
+            ticket: /data/state/drive/gateway.ticket
+            kept: /data/state/drive/gateway
+            by_setup: true
         health:
           test: [test, -s, /data/state/own/gateway]
+        depends_on: [gateway]
+
+  # --------------------------------------------------------------- library
+  # The household's books. Kavita reads the folder the owner chose and can
+  # change nothing in it, and like all but the entry it has no way out to the
+  # internet. Only the bridge asks it anything: that says who may read what.
+  - name: library
+    component: Kavita, kuri-pub-library
+    # What either makes again, and what a dump holds.
+    not_backed_up:
+      - kavita/backups
+      - kavita/cache
+      - kavita/cache-long
+      - kavita/cache.db
+      - kavita/cache.db-shm
+      - kavita/cache.db-wal
+      - kavita/kavita.db
+      - kavita/kavita.db-shm
+      - kavita/kavita.db-wal
+      - kavita/logs
+      - kavita/temp
+      - bridge/cache
+    containers:
+      - name: kavita
+        image: docker.io/jvmilazz0/kavita
+        # Its interface is not the same from one release to the next: this is
+        # the one the bridge was tested with.
+        tag: "0.9.1"
+        digest: null
+        licence: GPL-3.0
+        memory: 1g
+        user: "{{files_user}}"
+        files:
+          start.sh: |
+            set -eu
+            umask 077
+            cd /kavita
+            if [ ! -e config/kavita.db ] && [ -e /dumps/kavita.sqlite ]; then
+              rm -f config/kavita.db.part
+              cp /dumps/kavita.sqlite config/kavita.db.part
+              mv config/kavita.db.part config/kavita.db
+            fi
+            exec /entrypoint.sh
+        entrypoint: [bash, /zerg/start.sh]
+        mounts:
+          - { file: start.sh, at: /zerg/start.sh }
+          - { data: kavita, at: /kavita/config, owner: "{{files_user}}" }
+          - { data: dumps/library, service: backup, at: /dumps, read_only: true }
+          - { root: folder, at: /files, read_only: true }
+        health:
+          test: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:5000/api/health"]
+
+      - name: library
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 512m
+        user: "{{files_user}}"
+        files:
+          library.toml: |
+            kavita = "http://kavita:5000"
+            state = "/state"
+
+            # The same folder by the same name for each, and for the drive.
+            [disk]
+            kavita = "/files"
+            mount = "/files"
+            share = "/files"
+          start.sh: |
+            set -eu
+            trap 'exit 0' TERM INT
+            until [ -s /state/gateway ] || [ -s /state/gateway.ticket ]; do
+              sleep 1 & wait $!
+            done
+            exec kuri-pub-library /zerg/library.toml
+        entrypoint: [sh, /zerg/start.sh]
+        mounts:
+          - { file: library.toml, at: /zerg/library.toml }
+          - { file: start.sh, at: /zerg/start.sh }
+          - { data: bridge, at: /state, owner: "{{files_user}}" }
+          - { root: folder, at: /files, read_only: true }
+        pairs:
+          - as: [back-end]
+            ticket: /state/gateway.ticket
+            kept: /state/gateway
+        health:
+          test: [test, -s, /state/gateway]
         depends_on: [gateway]
 
   # ------------------------------------------------------------------ page
@@ -448,7 +555,7 @@ services:
             set -eu
             umask 077
             state=/state
-            databases="household"
+            databases="household library"
             gone="the backups are gone from the backup directory: connect its disk and run 'zerg backup', or if it is lost for good, begin again with 'zerg backup --new'"
             wrong() { echo "$*" >&2; echo "$*" > "$state/wrong"; exit 1; }
             # Whether the last backup is at least so many seconds old.
@@ -552,24 +659,28 @@ services:
           - { data: state, at: /state }
         health:
           test: [sh, /zerg/backup.sh, health]
-        depends_on: [dot-dump]
+        depends_on: [dot-dump, kavita-dump]
 
-      # Waits to be asked, then copies each of kuri-dot's databases, whole
-      # or not at all.
+      # Waits to be asked, then copies each database in FROM, whole or not
+      # at all.
       - name: dot-dump
         image_of: gateway
         licence: blessing
         memory: 128m
         user: "10002:10002"
-        files:
+        env:
+          FROM: /from/state/household.sqlite /from/state/chat.sqlite
+        files: &dump
           dump.sh: |
             set -u
             umask 077
             cd /dumps
             trap 'exit 0' TERM INT
             all() {
-              for name in household chat; do
-                sqlite3 "file:/household/state/$name.sqlite?mode=ro" ".timeout 20000" ".backup $name.part" || return 1
+              for from in $FROM; do
+                name=${from##*/}
+                name=${name%.*}
+                sqlite3 "file:$from?mode=ro" ".timeout 20000" ".backup $name.part" || return 1
                 [ "$(sqlite3 "$name.part" 'PRAGMA quick_check')" = ok ] || return 1
                 mv "$name.part" "$name.sqlite" || return 1
               done
@@ -587,7 +698,24 @@ services:
         mounts:
           - { file: dump.sh, at: /zerg/dump.sh }
           - { data: dumps/household, at: /dumps, owner: "10002:10002" }
-          - { data: dot, service: household, at: /household, read_only: true }
+          - { data: dot, service: household, at: /from, read_only: true }
         health:
           test: [test, -w, /dumps]
         depends_on: [dot]
+
+      - name: kavita-dump
+        image_of: gateway
+        licence: blessing
+        memory: 128m
+        user: "{{files_user}}"
+        env:
+          FROM: /from/kavita.db
+        files: *dump
+        entrypoint: [sh, /zerg/dump.sh]
+        mounts:
+          - { file: dump.sh, at: /zerg/dump.sh }
+          - { data: dumps/library, at: /dumps, owner: "{{files_user}}" }
+          - { data: kavita, service: library, at: /from, read_only: true }
+        health:
+          test: [test, -w, /dumps]
+        depends_on: [kavita]

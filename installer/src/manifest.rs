@@ -2398,7 +2398,7 @@ mod tests {
         let script = |m: &Manifest| m.container("restic").unwrap().1.files["backup.sh"].clone();
         let (base, home) = (script(&Manifest::base()), script(&Manifest::home()));
         let same = base
-            .replace("databases=\"postgres mariadb\"", "databases=\"household\"")
+            .replace("databases=\"postgres mariadb\"", "databases=\"household library\"")
             .replace("/dumps/*/*.sql\n", "/dumps/*/*.sqlite\n")
             .replace(
                 "keeps its secrets, and with them what the\n# login has in its database, from changing halfway through.",

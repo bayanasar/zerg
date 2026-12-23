@@ -27,14 +27,15 @@ which the others speak to over the network.
 | metrics | Grafana OSS | `docker.io/grafana/grafana` | AGPL-3.0 (some packages Apache-2.0) |
 | backup | restic | `docker.io/restic/restic` | BSD-2-Clause |
 
-A home (`stack/home.yaml`) runs Caddy, step-ca and restic as above, and one
-image built here (`images/pub/`), with:
+A home (`stack/home.yaml`) runs Caddy, step-ca and restic as above, Kavita,
+and one image built here (`images/pub/`):
 
 | Service | Component | From | Licence |
 |---|---|---|---|
-| home, household, files, page | Kuri Link's gateway, kuri-dot, kuri-pub, the Kuri app | `github.com/kuriyen` | MIT or Apache-2.0 |
+| library | Kavita | `docker.io/jvmilazz0/kavita` | GPL-3.0 |
+| home, household, files, library, page | Kuri Link's gateway, kuri-dot, kuri-pub, the Kuri app | `github.com/kuriyen` | MIT or Apache-2.0 |
 | backup | SQLite's shell | Alpine Linux's `sqlite` | public domain (`blessing`) |
-| all of these | Alpine Linux's base | `docker.io/library/alpine` | several, BusyBox's GPL-2.0 among them |
+| all of these but Kavita | Alpine Linux's base | `docker.io/library/alpine` | several, BusyBox's GPL-2.0 among them |
 
 What each asks when its image is passed on:
 
@@ -45,11 +46,13 @@ What each asks when its image is passed on:
   MIT licence text without a copyright line; credit goes to the
   oauth2-proxy authors.
 - **AGPL-3.0 (ONLYOFFICE Docs, Grafana), GPL-2.0 (MariaDB, BusyBox),
-  GPL-3.0 (LinuxServer.io's scripts in the BookStack image)**: every release that
+  GPL-3.0 (Kavita, LinuxServer.io's scripts in the BookStack image)**: every release that
   carries these images also carries, or says where to get, the matching
   source of the exact versions it ships. Offline bundles carry the source
   archives themselves. Neither ONLYOFFICE's nor Grafana's licence grants
   their trademarks.
+- **Kavita** is a program of its own, which the library's bridge asks over
+  the network. Nothing of it is linked into, or copied into, anything of ours.
 - **ONLYOFFICE Docs**: 10.0 or later only. Before 10.0 the community
   edition stops at 20 open documents; 10.0 removed that limit.
 - **Meilisearch**: the community edition only. The project also publishes

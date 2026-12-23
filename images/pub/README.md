@@ -1,9 +1,10 @@
 # pub's image
 
 A home runs one image of ours beside those of others: it holds the gateway,
-the household's log, setup, the program beside the files, the follower, what
-answers for the home's names, and the two pages. A release of `zerg` brings
-it. With a `zerg` built from source, you build it once yourself.
+the household's log, setup, the program beside the files, the library's
+bridge to Kavita, the follower, what answers for the home's names, and the two
+pages. A release of `zerg` brings it. With a `zerg` built from source, you
+build it once yourself.
 
 You need Docker with Buildx, 6 GiB of memory, 20 GiB free and a way to the
 Internet. It takes most of an hour. From the root of this repository:
@@ -21,7 +22,7 @@ Everything comes from public repositories, each at the version that the
 |---|---|
 | `kuri-link-gateway` | `kuriyen/kuri-link` |
 | `kuri-dot` | `kuriyen/kuri-dot` |
-| `kuri-pub-setup`, `kuri-pub-files`, `kuri-pub-follow` | `kuriyen/kuri-pub` |
+| `kuri-pub-setup`, `kuri-pub-files`, `kuri-pub-library`, `kuri-pub-follow` | `kuriyen/kuri-pub` |
 | the page for every day and the setup page | `kuriyen/kuri-app` |
 | `zerg-names` | `names/` here |
 

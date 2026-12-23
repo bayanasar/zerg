@@ -163,11 +163,13 @@ every day, with your household's files and chat, and one where whoever has
 the say decides who gets in and what each may use. Nobody has a password:
 each phone and computer is let in once, by a link or a code to scan.
 
+**It is not yet for everyone.** No release brings the image of pub's programs,
+so that you first build it from source, once, which takes about an hour.
+
 **What you need.** A Linux machine at home that stays on, with 2 processors,
 4 GiB of memory and 10 GiB free beside your files;
 [Docker Engine](https://docs.docker.com/engine/install/) as above; and
-`zerg`. Built from source, it also asks for the image of pub's programs,
-which you build once (`images/pub/README.md`).
+`zerg`, which asks for the image you built (`images/pub/README.md` says how).
 
 ```
 sudo zerg install home
@@ -203,19 +205,27 @@ a change before it is made: nothing answers there yet.
 
 **What is where.** Everything the home keeps for itself is in `/srv/zerg`, for
 root alone, and its settings and keys are in `/etc/zerg`. Your files are in
-the folder you chose. One program sees it, runs as whoever the folder
-belongs to, and sees nothing else of the machine.
+the folder you chose. Three programs see it, and nothing else of the machine:
+the one beside your files, which is the only one that can change them, and the
+library's two, which only read. They run as whoever the folder belongs to, and
+have no way out to the internet.
 
-**The copies** hold who is in the household, their devices, chat, every
-setting and key. They do not hold the files in your folder: back those up
+**Files and books.** Both are there from the start and given to nobody. On the
+setup page, under Services, add Files, and then choose which folders are shared
+and with whom. Add Library, and choose which folder holds the books.
+A folder is one or the other, so that who may read a book is asked in one place
+only. The library is [Kavita](https://www.kavitareader.com), which nobody has
+to sign in to.
+
+**The copies** hold who is in the household, their devices, chat, how far each
+has read, every setting and key. They do not hold the files in your folder: back those up
 yourself. ["Backups"](#backups) and ["Restoring"](#restoring) work as they do
 for a company. Put a copy of your folder in its place first; a restored home
 does not start without it, unless you make an empty one. Every device gets in
 as before, if the home has the same name.
 
-**Not yet.** Pub's app for phones and the library, the drive and the
-assistant cannot be added yet, nor can your files be on another machine than
-this one.
+**Not yet.** Pub's app for phones and the assistant cannot be added yet, nor
+can your files be on another machine than this one.
 
 ## Changing something
 

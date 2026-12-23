@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # One image with all that a home's pub runs: the gateway, the household's log,
-# setup, the program beside the files, the follower, what answers for the
-# home's names, and the two pages. It is built from the root of this
+# setup, the program beside the files, the library's bridge, the follower, what
+# answers for the home's names, and the two pages. It is built from the root of this
 # repository: images/pub/README.md says how.
 #
 # Each source is a stage of its own, so that `--build-context NAME=DIR` can
@@ -55,9 +55,10 @@ WORKDIR /src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --locked --jobs "$JOBS" \
-        -p kuri-pub-setup -p kuri-pub-files -p kuri-pub-follow \
+        -p kuri-pub-setup -p kuri-pub-files -p kuri-pub-follow -p kuri-pub-library \
     && install -D -t /out /target/release/kuri-pub-setup \
-        /target/release/kuri-pub-files /target/release/kuri-pub-follow
+        /target/release/kuri-pub-files /target/release/kuri-pub-follow \
+        /target/release/kuri-pub-library
 
 FROM rust AS names
 COPY . /src
