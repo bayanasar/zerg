@@ -95,6 +95,8 @@ struct Person {
     owner: bool,
     #[serde(default)]
     devices: Vec<Device>,
+    #[serde(default)]
+    tickets: Vec<Ticket>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,9 +105,21 @@ struct Device {
 }
 
 #[derive(Debug, Deserialize)]
+struct Ticket {
+    ticket: String,
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct Service {
     service: String,
     added: bool,
+}
+
+/// A link that lets one browser in, once.
+pub struct Link {
+    pub url: String,
+    pub name: String,
 }
 
 impl Home {
@@ -317,6 +331,57 @@ impl Home {
             .collect())
     }
 
+    /// A new link that opens the setup page for `person`. One that they did
+    /// not use stops working.
+    pub fn link(&self, engine: &dyn Engine, person: &str) -> Result<Link, String> {
+        #[derive(Deserialize)]
+        struct Answer {
+            link: Option<String>,
+            name: String,
+        }
+        let household = self.household(engine)?;
+        let Some(p) = household.persons.iter().find(|p| p.person == person) else {
+            return Err(format!("{person} is not in this household"));
+        };
+        if !p.owner {
+            return Err(format!(
+                "{person} is not an owner of this home: an owner lets others in, on the setup page"
+            ));
+        }
+        for old in p.tickets.iter().filter(|t| t.role == FOR_SETUP) {
+            self.ask(engine, "withdraw", &json!({ "ticket": old.ticket }))
+                .map_err(|e| format!("the link before this one could not be withdrawn: {e}"))?;
+        }
+        let args = json!({ "person": person, "role": FOR_SETUP });
+        let text = self
+            .ask(engine, "pair", &args)
+            .map_err(|e| format!("setup gave no link: {e}"))?;
+        let wrong = "setup's answer to a request for a link could not be read";
+        let answer: Answer = serde_json::from_str(&text).map_err(|_| wrong.to_string())?;
+        Ok(Link {
+            url: answer.link.ok_or(wrong)?,
+            name: answer.name,
+        })
+    }
+
+    /// Whether the link that a ticket of this name is in was used, or is
+    /// no good any more. Nothing if neither.
+    pub fn used(
+        &self,
+        engine: &dyn Engine,
+        person: &str,
+        name: &str,
+    ) -> Result<Option<bool>, String> {
+        let household = self.household(engine)?;
+        let Some(p) = household.persons.iter().find(|p| p.person == person) else {
+            return Ok(Some(false));
+        };
+        if p.tickets.iter().any(|t| t.ticket == name) {
+            return Ok(None);
+        }
+        Ok(Some(p.devices.iter().any(|d| d.role == FOR_SETUP)))
+    }
+
     /// What setup cannot do now, if there is something.
     pub fn trouble(&self, engine: &dyn Engine) -> Result<Option<String>, String> {
         Ok(self.household(engine)?.trouble.map(|t| match t {
@@ -335,6 +400,15 @@ fn said(stderr: &str) -> String {
 /// Whether a file is there, and not empty.
 fn there(engine: &dyn Engine, container: &str, path: &str) -> Result<bool, String> {
     Ok(engine.exec(container, &["test", "-s", path], b"")?.ok())
+}
+
+/// `text` as a code to scan, black on white whatever the terminal's own
+/// colours are, so that a camera reads it the right way round.
+pub fn code(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).ok()?;
+    let drawn = code.render::<qrcode::render::unicode::Dense1x2>().build();
+    let lines = drawn.lines().map(|l| format!("\x1b[30;107m{l}\x1b[0m\n"));
+    Some(lines.collect())
 }
 
 #[cfg(test)]
@@ -499,5 +573,40 @@ mod tests {
         engine.world().home.persons.clear();
         let e = home.first_owner(&engine, None).unwrap_err();
         assert!(e.contains("nobody has the say"), "{e}");
+    }
+
+    #[test]
+    fn a_new_link_takes_the_place_of_one_not_used() {
+        let (engine, home) = begun();
+        let owner = fake::home_answers().home.unwrap().owner;
+        home.first_owner(&engine, owner.as_ref()).unwrap();
+        assert_eq!(home.owners(&engine), Ok(vec![("ana".into(), false)]));
+        let first = home.link(&engine, "ana").unwrap();
+        assert_eq!(home.used(&engine, "ana", &first.name), Ok(None));
+        let second = home.link(&engine, "ana").unwrap();
+        assert_ne!(first.url, second.url);
+        assert_eq!(home.used(&engine, "ana", &first.name), Ok(Some(false)));
+        // Its ticket goes, and the device is there.
+        let device = json!({"tickets": [], "devices": [{"device": "k", "role": "setup"}]});
+        for (k, v) in device.as_object().unwrap() {
+            engine.world().home.person("ana")[k] = v.clone();
+        }
+        assert_eq!(home.used(&engine, "ana", &second.name), Ok(Some(true)));
+        assert_eq!(home.owners(&engine), Ok(vec![("ana".into(), true)]));
+        // Only an owner opens the setup page.
+        engine.world().home.person("ana")["owner"] = json!(false);
+        assert!(home.link(&engine, "ana").is_err());
+        assert!(home.link(&engine, "eve").is_err());
+    }
+
+    #[test]
+    fn a_code_is_dark_on_light() {
+        let drawn = code("https://setup-home.local/#kurilink-x").unwrap();
+        let lines: Vec<&str> = drawn.lines().collect();
+        // Four modules of quiet, and then a corner's square.
+        assert!(lines[0].starts_with("\u{1b}[30;107m     "), "{drawn}");
+        let corner = "\u{1b}[30;107m    \u{2588}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2588}";
+        assert!(lines[2].starts_with(corner), "{drawn}");
+        assert!(lines.iter().all(|l| l.ends_with("\u{1b}[0m")));
     }
 }

@@ -18,6 +18,7 @@ use crate::browser::Browser;
 use crate::engine::{Docker, Engine};
 use crate::facts::Facts;
 use crate::files::{self, Mode};
+use crate::home::{self, Home};
 use crate::install::{self, Install, State, Which};
 use crate::manifest::Manifest;
 use crate::plan;
@@ -34,6 +35,11 @@ const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 * 60 }
 
 /// Where the first administrator's link goes when no one watches.
 const LINK_FILE: &str = "first-admin-link.txt";
+/// The same for a home's first owner.
+const SETUP_LINK_FILE: &str = "setup-link.txt";
+/// How long the gateway holds a link's ticket.
+const LINK_LASTS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 * 60 });
+
 /// What is told to the person goes to standard error; standard output is
 /// left to what another program may read.
 fn say(text: &str) {
@@ -528,6 +534,10 @@ impl Outside {
             return Err(format!("not everything works:\n{wrong}"));
         }
         install.keep_good(blueprint)?;
+        if let Some(home) = &blueprint.home {
+            let names = look.names().and_then(|n| n.wrong);
+            return self.moved_in(install, blueprint, home, engine, &*web, names);
+        }
 
         say(&format!(
             "\nZerg is up at {}{}\n",
@@ -602,6 +612,131 @@ impl Outside {
         say("\nWhether everything still works: `zerg verify`.");
         Ok(())
     }
+
+    /// What is left for the owner of a home that is up: to have their first
+    /// device trust it, and to open the link that lets it in.
+    fn moved_in(
+        &self,
+        install: &Install,
+        blueprint: &Blueprint,
+        home: &Home,
+        engine: &dyn Engine,
+        web: &dyn Web,
+        names: Option<String>,
+    ) -> Result<(), String> {
+        let say = &self.say;
+        let a = &blueprint.answers;
+        say(&format!("\nYour home's pub is up: {}", a.public_url("pub")));
+        if names.is_some() {
+            say(&format!(
+                "\nNot every name leads here yet.\n{}",
+                indented(&verify::records(blueprint))
+            ));
+        }
+        let owners = home.owners(engine)?;
+        let Some((owner, false)) = owners
+            .first()
+            .filter(|_| !owners.iter().any(|(_, can)| *can))
+        else {
+            say("\nWhoever has the say in it lets others in on the setup page:");
+            say(&format!("  {}", a.public_url("setup")));
+            say("A new link to that page, if every device was lost: `zerg link`. Whether\neverything still works: `zerg verify`.");
+            return Ok(());
+        };
+        if let Some(fingerprint) = web.fingerprint() {
+            say(&self.trust(a, &fingerprint));
+        }
+        self.let_the_owner_in(install, home, engine, owner)
+    }
+
+    /// How a device comes to trust a home that has its own certificates.
+    fn trust(&self, a: &Answers, fingerprint: &str) -> String {
+        let url = a.start_url();
+        format!(
+            "\nFirst, once on each phone and computer: open this page on it, on the home's own\n\
+             WiFi, and do what it says. The device then trusts your home's pages.\n\n  {url}\n\n{}\
+             The page has you compare a long number. It is this one:\n  {fingerprint}",
+            self.drawn(&url)
+        )
+    }
+
+    /// `text` as a code to scan, for a person at a terminal.
+    fn drawn(&self, text: &str) -> String {
+        match self.seen {
+            true => home::code(text).map_or(String::new(), |c| c + "\n"),
+            false => String::new(),
+        }
+    }
+
+    /// Shows the link that opens the setup page for `person`, and at a
+    /// terminal waits until it was opened.
+    fn let_the_owner_in(
+        &self,
+        install: &Install,
+        home: &Home,
+        engine: &dyn Engine,
+        person: &str,
+    ) -> Result<(), String> {
+        let say = &self.say;
+        const ONCE: &str = "It works once, for ten minutes, and has the say in your home: show it to no one.\nAnother, at any time: `zerg link`.";
+        let link = home.link(engine, person)?;
+        if !self.seen {
+            let path = install.dir().join(SETUP_LINK_FILE);
+            files::write(&path, &format!("{}\n", link.url), Mode::Private)?;
+            say(&format!(
+                "\nThe link that lets your first device in is in {}\n{ONCE}",
+                path.display()
+            ));
+            return Ok(());
+        }
+        say(&format!(
+            "\nThen, on the device you want to look after your home with, open this link, or\n\
+             scan the code:\n\n  {}\n\n{}{ONCE}\n\n\
+             Waiting for it to be opened. You need not stay: press Ctrl-C to go.",
+            link.url,
+            self.drawn(&link.url)
+        ));
+        let start = Instant::now();
+        while start.elapsed() < LINK_LASTS {
+            match home.used(engine, person, &link.name)? {
+                Some(true) => {
+                    say("\nYour device is in. Everything else is on the page it shows now.");
+                    return Ok(());
+                }
+                Some(false) => break,
+                None => std::thread::sleep(Duration::from_secs(2)),
+            }
+        }
+        say("\nNobody opened it, and it no longer works. `zerg link` gives another.");
+        Ok(())
+    }
+}
+
+/// A new link to the setup page, for an owner who lost every device, or did
+/// not use the first.
+pub fn link(dir: &Path, person: Option<String>) -> Result<u8, String> {
+    let i = applied(dir)?;
+    let Some(home) = &i.blueprint.home else {
+        return Err(
+            "this install is not a home: `zerg admin-link` lets its administrator in".into(),
+        );
+    };
+    let owners = home.owners(&i.engine)?;
+    let person = match (person, owners.as_slice()) {
+        (Some(person), _) => person,
+        (None, [(only, _)]) => only.clone(),
+        (None, []) => return Err("the home has no owner yet: `zerg apply` writes them".into()),
+        (None, all) => {
+            let names: Vec<&str> = all.iter().map(|(p, _)| p.as_str()).collect();
+            return Err(format!(
+                "for which owner: {}? Say `zerg link NAME`",
+                names.join(" or ")
+            ));
+        }
+    };
+    let outside = Outside::real(i.install.dir());
+    outside.let_the_owner_in(&i.install, home, &i.engine, &person)?;
+    Ok(0)
 }
 
 /// What to tell of the first administrator's link: the link itself to a
@@ -1265,15 +1400,46 @@ mod tests {
         assert!(p.chosen().unwrap_err().contains("12 characters"));
     }
 
+    /// The setup link in what was said, if there is one.
+    fn setup_link(said: &str) -> Option<&str> {
+        let mut lines = said.lines().map(str::trim);
+        lines.find(|l| l.starts_with("https://setup-home.local/#"))
+    }
+
     #[test]
-    fn a_home_comes_up_and_a_second_run_changes_nothing() {
+    fn a_home_comes_up_and_its_owner_is_given_the_first_way_in() {
         let m = Machine::with("home", home_answers());
         m.apply(Some(PHRASE)).unwrap();
-        assert!(m.said().contains("https://pub-home.local"));
+        let said = m.said();
+        assert!(said.contains("Your home's pub is up: https://pub-home.local"));
+        // First what makes a device trust it, and only then the link.
+        let (trust, link) = (said.find("AA:BB").unwrap(), said.find("/#ticket-").unwrap());
+        assert!(trust < link, "{said}");
+        assert!(said.contains("http://home.local\n"), "{said}");
+        assert!(said.contains("\u{2588}"), "a code to scan: {said}");
         let state = m.install().state().unwrap();
         assert_eq!(state.home.unwrap().added, ["pub", "chat"]);
+
+        // Nobody used it: the next run gives another, and does nothing else.
+        let first = setup_link(&said).unwrap().to_string();
         m.engine.log();
         m.apply(None).unwrap();
+        let said = m.said();
+        assert_ne!(setup_link(&said).unwrap(), first);
+        let changed: Vec<String> = m.engine.log();
+        let changes = |l: &&String| !l.starts_with("up ") && *l != "task prepare";
+        let changed: Vec<&String> = changed.iter().filter(changes).collect();
+        assert_eq!(changed.len(), 2, "{changed:#?}");
+        assert!(changed[0].contains("withdraw") && changed[1].contains("pair"));
+
+        // Once a device is in, a run has nothing to give.
+        m.engine.world().home.person("ana")["devices"] =
+            serde_json::json!([{"device": "k", "role": "setup"}]);
+        m.engine.log();
+        m.apply(None).unwrap();
+        let said = m.said();
+        assert_eq!(setup_link(&said), None, "{said}");
+        assert!(said.contains("zerg link"), "{said}");
         let log = m.engine.log();
         let changes = |l: &String| !l.starts_with("up ") && l != "task prepare";
         assert!(!log.iter().any(changes), "{log:#?}");
@@ -1294,6 +1460,7 @@ mod tests {
             "exec setup kuri-pub-setup /zerg/setup.toml add_person",
             "exec setup kuri-pub-setup /zerg/setup.toml set_display",
             "exec restic sh /zerg/backup.sh",
+            "exec setup kuri-pub-setup /zerg/setup.toml pair",
         ];
         for (n, step) in cut.iter().enumerate() {
             let m = Machine::with(&format!("home-cut-{n}"), home_answers());
@@ -1303,10 +1470,12 @@ mod tests {
                 .insert(step.to_string(), "cut off".into());
             assert!(m.apply(Some(PHRASE)).is_err(), "{step}");
             m.engine.world().broken.clear();
+            m.said();
             let state = m.install().state().unwrap();
             let phrase = (!state.opens(&m.answers.backup_dir)).then_some(PHRASE);
             m.apply(phrase)
                 .unwrap_or_else(|e| panic!("after {step}: {e}"));
+            assert!(setup_link(&m.said()).is_some(), "after {step}");
             let mut w = m.engine.world();
             assert_eq!(w.home.persons.len(), 1, "after {step}");
             assert_eq!(w.home.person("ana")["display"], "Ana", "after {step}");
@@ -1329,6 +1498,21 @@ mod tests {
         let e = m.apply(None).unwrap_err();
         assert!(e.contains(gone), "{e}");
         assert!(!m.engine.log().iter().any(|l| l.starts_with("up ")));
+    }
+
+    #[test]
+    fn a_homes_link_is_in_a_file_when_no_one_watches() {
+        let mut m = Machine::with("home-unseen", home_answers());
+        m.seen = false;
+        m.apply(Some(PHRASE)).unwrap();
+        let said = m.said();
+        assert_eq!(setup_link(&said), None, "{said}");
+        assert!(!said.contains("ticket-"), "{said}");
+        let path = m.dir.join(SETUP_LINK_FILE);
+        assert!(said.contains(&path.display().to_string()), "{said}");
+        assert!(!files::others_may(&path));
+        let link = fs::read_to_string(path).unwrap();
+        assert!(setup_link(&link).is_some(), "{link}");
     }
 
     #[test]

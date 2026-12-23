@@ -207,6 +207,14 @@ enum Cmd {
         #[command(flatten)]
         dir: Dir,
     },
+    /// Make a new link with which an owner of a home opens its setup page,
+    /// on a new device or when every other was lost.
+    Link {
+        /// Which owner, if there are several.
+        person: Option<String>,
+        #[command(flatten)]
+        dir: Dir,
+    },
     /// Read the machine, change nothing; write the facts as JSON.
     Preflight {
         /// Write the facts here instead of to standard output.
@@ -294,6 +302,7 @@ fn run(cmd: Cmd) -> Result<u8, String> {
         ),
         Cmd::Passphrase { dir, secret } => commands::passphrase(&dir.path(), &secret.passphrase()),
         Cmd::AdminLink { dir } => commands::admin_link(&dir.path()),
+        Cmd::Link { person, dir } => commands::link(&dir.path(), person),
         Cmd::Preflight { out, egress } => {
             announce(&egress);
             let facts = probe::preflight(&egress);
