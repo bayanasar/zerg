@@ -263,9 +263,14 @@ impl Answers {
         Ok(())
     }
 
+    /// The public name of the route `host`.
+    pub fn name_of(&self, host: &str) -> String {
+        format!("{host}.{}", self.portal_domain)
+    }
+
     /// What a browser opens to reach the route `host`.
     pub fn public_url(&self, host: &str) -> String {
-        self.public_url_of(&format!("{host}.{}", self.portal_domain))
+        self.public_url_of(&self.name_of(host))
     }
 
     /// The same, by the whole name.

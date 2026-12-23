@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::answers::{Answers, Provider};
+use crate::answers::{normal_absolute, Answers, Provider};
 use crate::network::Subnet;
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -206,6 +206,9 @@ pub struct Container {
     /// How people reach it through the entry, and how they log in.
     #[serde(default)]
     pub route: Option<Route>,
+    /// Pages the entry serves itself, from files. The entry's alone.
+    #[serde(default)]
+    pub sites: Vec<Site>,
     #[serde(default)]
     pub health: Option<Health>,
     /// A command the installer runs in it once it is healthy, and again at
@@ -384,6 +387,61 @@ pub struct Route {
     pub page: Option<Page>,
 }
 
+/// A page the entry serves itself, at a name of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// The first label of its public name, as a route's.
+    pub host: String,
+    /// The directory of its files, in the entry.
+    pub files: String,
+    /// The Content-Security-Policy every answer carries. `{{styles}}` in it
+    /// stands for the hashes that the page's own `index.html` names in its
+    /// policy's `style-src`, and for nothing else from there: which inline
+    /// styles a page has changes with what it was built with.
+    pub policy: String,
+    /// What the entry says itself, by path: no version of the page's files
+    /// can say it differently.
+    #[serde(default)]
+    pub says: BTreeMap<String, Says>,
+    /// How the start page names it; one without is not on it.
+    #[serde(default)]
+    pub page: Option<Page>,
+}
+
+/// What a page is told at a path: one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Told")]
+pub enum Says {
+    /// This text, which is JSON.
+    Json(String),
+    /// This file of the entry's, which is JSON.
+    File(String),
+}
+
+/// The same as it is written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Told {
+    json: Option<String>,
+    file: Option<String>,
+}
+
+impl TryFrom<Told> for Says {
+    type Error = &'static str;
+
+    fn try_from(told: Told) -> Result<Says, Self::Error> {
+        match (told.json, told.file) {
+            (Some(text), None) => Ok(Says::Json(text)),
+            (None, Some(path)) => Ok(Says::File(path)),
+            _ => Err("exactly one of json and file"),
+        }
+    }
+}
+
+/// What stands in a site's policy for the hashes of the page's styles.
+pub const STYLES: &str = "{{styles}}";
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
@@ -468,6 +526,12 @@ impl Container {
             .chain(self.entrypoint.iter().flatten())
             .chain(self.command.iter().flatten())
             .map(String::as_str)
+    }
+
+    /// The first label of each public name it has at the entry.
+    pub fn hosts(&self) -> impl Iterator<Item = &str> {
+        let sites = self.sites.iter().map(|s| s.host.as_str());
+        self.route.iter().map(|r| r.host.as_str()).chain(sites)
     }
 }
 
@@ -588,8 +652,8 @@ impl Manifest {
     pub fn context(&self, answers: &Answers, network: Subnet) -> Context {
         let urls: BTreeMap<String, String> = self
             .containers()
-            .filter_map(|(_, c)| c.route.as_ref())
-            .map(|r| (r.host.clone(), answers.public_url(&r.host)))
+            .flat_map(|(_, c)| c.hosts())
+            .map(|host| (host.to_string(), answers.public_url(host)))
             .collect();
         let login = self.with_role(Role::Login).map(|(_, c)| c);
         let route = login.and_then(|c| c.route.as_ref());
@@ -1002,13 +1066,23 @@ impl Manifest {
                     }
                 }
             }
+            for host in c.hosts() {
+                if !label(host) {
+                    e.push(at(format!("route host {host:?} is not a plain name")));
+                }
+                if !hosts.insert(host) {
+                    e.push(at(format!("route host {host} is used twice")));
+                }
+            }
+            if !c.sites.is_empty() && c.role != Some(Role::Entry) {
+                e.push(at("serves pages; only the entry does that".into()));
+            }
+            for site in &c.sites {
+                for wrong in self.site_faults(c, site) {
+                    e.push(at(format!("page {}: {wrong}", site.host)));
+                }
+            }
             if let Some(r) = &c.route {
-                if !label(&r.host) {
-                    e.push(at(format!("route host {:?} is not a plain name", r.host)));
-                }
-                if !hosts.insert(r.host.as_str()) {
-                    e.push(at(format!("route host {} is used twice", r.host)));
-                }
                 if !c.ports.contains_key(&r.port) {
                     e.push(at(format!("route port {} is not one of its ports", r.port)));
                 }
@@ -1108,6 +1182,66 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// What is wrong with a page the entry serves. All of it goes into the
+    /// Caddyfile, and a policy that is not what it looks like protects no
+    /// one.
+    fn site_faults(&self, c: &Container, site: &Site) -> Vec<String> {
+        let mut e = Vec::new();
+        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
+        let kept = |path: &str| {
+            let mut data = c.mounts.iter().filter(|m| m.data.is_some());
+            normal_absolute(path) && url_chars(path) && data.any(|m| under(path, &m.at))
+        };
+        if !kept(&site.files) {
+            e.push(format!(
+                "files {:?} is not in what the entry has",
+                site.files
+            ));
+        }
+        match expand(&site.policy.replace(STYLES, ""), &ctx) {
+            Err(why) => e.push(why),
+            Ok(policy) => {
+                let plain = |c: char| c.is_ascii_alphanumeric() || " ;'-./:".contains(c);
+                if !policy.chars().all(plain) {
+                    e.push(format!("policy {policy:?} is not a plain one"));
+                }
+                // With either, whatever gets into the page runs in it.
+                for bad in ["'unsafe-inline'", "'unsafe-eval'"] {
+                    if policy.contains(bad) {
+                        e.push(format!("its policy allows {bad}"));
+                    }
+                }
+                // Neither follows from default-src, so both have to be said.
+                for need in ["default-src ", "frame-ancestors ", "base-uri "] {
+                    if !policy.split(';').any(|d| d.trim().starts_with(need)) {
+                        e.push(format!("its policy has no {}", need.trim()));
+                    }
+                }
+            }
+        }
+        for (path, says) in &site.says {
+            if !path.starts_with('/') || !url_chars(path) {
+                e.push(format!("{path:?} is not a path"));
+            }
+            match says {
+                Says::File(f) if !kept(f) => {
+                    e.push(format!("file {f:?} is not in what the entry has"));
+                }
+                Says::File(_) => {}
+                Says::Json(text) => match expand(text, &ctx) {
+                    Err(why) => e.push(why),
+                    Ok(text) => {
+                        let json = serde_json::from_str::<serde_json::Value>(&text).is_ok();
+                        if !json || text.contains('`') {
+                            e.push(format!("what it says at {path} is not JSON"));
+                        }
+                    }
+                },
+            }
+        }
+        e
+    }
+
     /// The login's master key: the file its settings name, if that is in a
     /// data directory of its own, where it is kept and backed up.
     pub fn login_key_file(&self) -> Option<&str> {
@@ -1196,6 +1330,12 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
                 .get(host)
                 .cloned()
                 .ok_or_else(|| format!("{{{{url:{host}}}}}: no route has that host"))?,
+            // The same for a WebSocket, which a page's policy names apart.
+            Some(("wss", host)) => ctx
+                .urls
+                .get(host)
+                .map(|url| url.replacen("https:", "wss:", 1))
+                .ok_or_else(|| format!("{{{{wss:{host}}}}}: no route has that host"))?,
             _ => return Err(format!("unknown placeholder {{{{{name}}}}}")),
         };
         out.push_str(&value);
@@ -1824,6 +1964,47 @@ mod tests {
         }
         for role in [Role::Login, Role::LoginSetup] {
             fails(&|page| page.role = Some(role), "one must");
+        }
+    }
+
+    /// The small tier with a change to its text, which has to be one.
+    fn small_with(old: &str, new: &str) -> Result<Manifest, String> {
+        let text = crate::fake::SMALL.replacen(old, new, 1);
+        assert_ne!(text, crate::fake::SMALL, "the manifest has {old:?}");
+        Manifest::from_yaml(&text)
+    }
+
+    #[test]
+    fn a_page_the_entry_serves_is_in_its_data_and_has_a_policy() {
+        let with = |files: &str, policy: &str| {
+            let at = "        mounts:\n";
+            let site = format!("{{ host: own, files: {files}, policy: \"{policy}\" }}");
+            let mount = "{ data: own, at: /own }";
+            let own = format!("        sites:\n          - {site}\n{at}          - {mount}\n");
+            small_with(at, &own)
+        };
+        let rest = "frame-ancestors 'none'; base-uri 'none'";
+        let policy = format!("default-src 'none'; style-src 'self'{{{{styles}}}}; {rest}");
+        with("/own/now", &policy).unwrap();
+        for files in ["/etc/caddy", "/own/../etc", "own", "/own//now"] {
+            let e = with(files, &policy).unwrap_err();
+            assert!(e.contains("not in what the entry has"), "{files}: {e}");
+        }
+        for (policy, why) in [
+            (rest.to_string(), "no default-src"),
+            ("default-src 'none'; base-uri 'none'".into(), "no frame-anc"),
+            (format!("default-src *; {rest}"), "not a plain one"),
+            (
+                format!("default-src 'unsafe-inline'; {rest}"),
+                "allows 'unsafe-inline'",
+            ),
+            (
+                format!("default-src 'unsafe-eval'; {rest}"),
+                "allows 'unsafe-eval'",
+            ),
+        ] {
+            let e = with("/own/now", &policy).unwrap_err();
+            assert!(e.contains(why), "{policy}: {e}");
         }
     }
 

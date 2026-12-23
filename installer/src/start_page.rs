@@ -6,24 +6,27 @@
 //! otherwise.
 
 use crate::answers::Answers;
-use crate::manifest::{Login, Manifest};
-use crate::render::routes;
+use crate::manifest::{Login, Manifest, Page};
+use crate::render::{routes, sites};
 
 pub fn start_page(m: &Manifest, a: &Answers) -> String {
+    let listed = |host: &str, page: &Page, who: &str| {
+        format!(
+            "<li><a href=\"{}\">{}</a><span>{}{who}</span></li>\n",
+            text(&a.public_url(host)),
+            text(&page.title),
+            text(&page.about),
+        )
+    };
     let services: String = routes(m, a)
         .filter_map(|(_, r)| {
-            let page = r.page.as_ref()?;
             let who = match r.login {
                 Login::ForwardAuth => " Administrators only.",
                 Login::Oidc | Login::Own => "",
             };
-            Some(format!(
-                "<li><a href=\"{}\">{}</a><span>{}{who}</span></li>\n",
-                text(&a.public_url(&r.host)),
-                text(&page.title),
-                text(&page.about),
-            ))
+            Some(listed(&r.host, r.page.as_ref()?, who))
         })
+        .chain(sites(m, a).filter_map(|s| Some(listed(&s.host, s.page.as_ref()?, ""))))
         .collect();
     include_str!("start_page.html")
         .replace("{{services}}", services.trim_end())

@@ -119,12 +119,19 @@ impl Blueprint {
             },
             routes: render::routes(m, a)
                 .map(|(c, r)| Route {
-                    name: format!("{}.{}", r.host, a.portal_domain),
+                    name: a.name_of(&r.host),
                     url: a.public_url(&r.host),
                     title: r.page.as_ref().map(|p| p.title.clone()),
                     console: r.login == Login::ForwardAuth,
                     login: c.role == Some(Role::Login),
                 })
+                .chain(render::sites(m, a).map(|s| Route {
+                    name: a.name_of(&s.host),
+                    url: a.public_url(&s.host),
+                    title: s.page.as_ref().map(|p| p.title.clone()),
+                    console: false,
+                    login: false,
+                }))
                 .collect(),
         })
     }

@@ -26,7 +26,8 @@ use sha2::{Digest, Sha256};
 use crate::answers::Answers;
 use crate::files::{self, make_private_dir, walk, Mode};
 use crate::manifest::{
-    expand, Container, Kind, Login, Manifest, Mount, Role, Root, Secret, Service,
+    expand, Container, Context, Kind, Login, Manifest, Mount, Role, Root, Says, Secret, Service,
+    Site, STYLES,
 };
 use crate::network::Subnet;
 use crate::secrets::{self, Secrets};
@@ -365,6 +366,13 @@ pub fn routes<'a>(
     v.into_iter()
 }
 
+/// The pages the entry serves itself, by host.
+pub fn sites<'a>(m: &'a Manifest, a: &'a Answers) -> impl Iterator<Item = &'a Site> {
+    let mut v: Vec<_> = m.wanted(a).flat_map(|(_, c)| &c.sites).collect();
+    v.sort_by(|x, y| x.host.cmp(&y.host));
+    v.into_iter()
+}
+
 struct Renderer<'a> {
     m: &'a Manifest,
     a: &'a Answers,
@@ -504,7 +512,8 @@ impl Renderer<'_> {
             // by them to check a certificate request, and the services
             // reach the login.
             internal.aliases = std::iter::once(a.portal_domain.clone())
-                .chain(routes(self.m, a).map(|(_, r)| format!("{}.{}", r.host, a.portal_domain)))
+                .chain(routes(self.m, a).map(|(_, r)| a.name_of(&r.host)))
+                .chain(sites(self.m, a).map(|s| a.name_of(&s.host)))
                 .collect();
         }
         let mut networks = BTreeMap::from([(INTERNAL, internal)]);
@@ -716,7 +725,7 @@ impl Renderer<'_> {
             .find(|(_, c)| c.role == Some(Role::ForwardAuth))
             .and_then(|(_, c)| Some(format!("{}:{}", c.name, c.ports.get("http")?)));
         for (c, r) in routes(m, a) {
-            let name = format!("{}.{}", r.host, a.portal_domain);
+            let name = a.name_of(&r.host);
             let upstream = format!("{}:{}", c.name, c.ports[&r.port]);
             s += &format!(
                 "\nhttp://{name} {{\n\tredir {}{{uri}}\n}}\n\n{} {{\n{import}",
@@ -768,6 +777,57 @@ impl Renderer<'_> {
             }
             s += "}\n";
         }
+        let ctx = m.context(a, self.network);
+        for page in sites(m, a) {
+            let name = a.name_of(&page.host);
+            s += &format!(
+                "\nhttp://{name} {{\n\tredir {}{{uri}}\n}}\n\n{} {{\n{import}{}}}\n",
+                a.public_url(&page.host),
+                site(&name),
+                self.site(page, &ctx)?
+            );
+        }
+        Ok(s)
+    }
+
+    /// How a page of the entry's own is served.
+    fn site(&self, page: &Site, ctx: &Context) -> Result<String, String> {
+        const BY_CADDY: &str = "{styles}";
+        let files = &page.files;
+        let mut s = String::new();
+        let mut policy = String::new();
+        for (n, part) in page.policy.split(STYLES).enumerate() {
+            if n > 0 {
+                policy += BY_CADDY;
+            }
+            policy += &expand(part, ctx)?;
+        }
+        if policy.contains(BY_CADDY) {
+            // Read at every request, since the files change without the
+            // entry being told. What is no hash is not taken: with one such
+            // word in its style-src, the page has none of its styles.
+            s += &format!(
+                "\tmap {{file.{files}/index.html}} {BY_CADDY} {{\n\
+                 \t\t`~style-src 'self'((?: '(?:sha256-[A-Za-z0-9+/]{{43}}=|sha384-[A-Za-z0-9+/]{{64}}|sha512-[A-Za-z0-9+/]{{86}}==)')*)[;\"]` \"${{1}}\"\n\
+                 \t\tdefault \"\"\n\
+                 \t}}\n"
+            );
+        }
+        s += &format!(
+            "\theader Content-Security-Policy \"{policy}\"\n\theader Cache-Control no-cache\n"
+        );
+        for (path, says) in &page.says {
+            s += &format!("\thandle {path} {{\n\t\theader Content-Type application/json\n");
+            s += &match says {
+                Says::Json(text) => format!("\t\trespond `{}`\n", expand(text, ctx)?),
+                Says::File(file) => {
+                    let (dir, file) = file.rsplit_once('/').expect("a validated path");
+                    format!("\t\troot * {dir}\n\t\trewrite * /{file}\n\t\tfile_server\n")
+                }
+            };
+            s += "\t}\n";
+        }
+        s += &format!("\thandle {{\n\t\troot * {files}\n\t\tfile_server\n\t}}\n");
         Ok(s)
     }
 
