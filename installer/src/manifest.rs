@@ -235,6 +235,26 @@ pub struct Container {
     /// has none of their data, and does not wait for them.
     #[serde(default)]
     pub does_without: Vec<String>,
+    /// The tickets that pair it with the home's gateway.
+    #[serde(default)]
+    pub pairs: Vec<Pairs>,
+}
+
+/// A ticket of the home's gateway, which a container is given once. It
+/// pairs with it, removes it, and keeps where the gateway is.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pairs {
+    /// What the gateway is asked for, in the words of its `pair` command.
+    #[serde(rename = "as")]
+    pub words: Vec<String>,
+    /// Where the container looks for the ticket.
+    pub ticket: String,
+    /// What it keeps once it has paired.
+    pub kept: String,
+    /// Whether setup pairs it the first time, when it adds the service.
+    #[serde(default)]
+    pub by_setup: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -268,6 +288,12 @@ pub enum Role {
     /// It takes the backups; the renderer writes the list of what is left
     /// out of them.
     Backup,
+    /// The home's gateway, `kuri-link-gateway`, which every device and
+    /// every service of the household reaches the others through.
+    Gateway,
+    /// The home's setup, `kuri-pub-setup`: who is in the household, their
+    /// devices, and what each may use.
+    HomeSetup,
 }
 
 impl Role {
@@ -277,7 +303,11 @@ impl Role {
             Role::Entry => &["Caddyfile", "index.html"],
             Role::Database => &["databases.sh"],
             Role::Backup => &["not-backed-up"],
-            Role::Login | Role::LoginSetup | Role::ForwardAuth => &[],
+            Role::Login
+            | Role::LoginSetup
+            | Role::ForwardAuth
+            | Role::Gateway
+            | Role::HomeSetup => &[],
         }
     }
 }
@@ -850,6 +880,17 @@ impl Manifest {
                 e.push(format!("{n} containers have the role {role:?}; one must"));
             }
         }
+        let paired = self.containers().any(|(_, c)| !c.pairs.is_empty());
+        if paired || having(Role::Gateway) + having(Role::HomeSetup) > 0 {
+            for role in [Role::Gateway, Role::HomeSetup] {
+                let n = having(role);
+                if n != 1 {
+                    e.push(format!(
+                        "{n} containers have the role {role:?}; a home has one"
+                    ));
+                }
+            }
+        }
         for role in [Role::ForwardAuth, Role::Database] {
             if having(role) > 1 {
                 e.push(format!("more than one container has the role {role:?}"));
@@ -1004,6 +1045,24 @@ impl Manifest {
                         "what is on the machine's network says why, and nothing here reaches it"
                             .into(),
                     ));
+                }
+            }
+            for p in &c.pairs {
+                let own = |path: &str| {
+                    c.mounts.iter().any(|m| {
+                        let written = m.data.is_some() && m.service.is_none() && !m.read_only;
+                        written && under(path, &m.at) && url_chars(path)
+                    })
+                };
+                let words = p.words.iter().all(|w| !w.is_empty() && url_chars(w));
+                if !own(&p.ticket) || !own(&p.kept) || p.words.is_empty() || !words {
+                    e.push(at(
+                        "a ticket is asked for in plain words, and left and kept in its own data"
+                            .into(),
+                    ));
+                }
+                if c.kind != Kind::Service {
+                    e.push(at("only what runs all the time is paired".into()));
                 }
             }
             if let Some(tls) = &c.tls {

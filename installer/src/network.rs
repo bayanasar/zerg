@@ -80,6 +80,12 @@ impl Subnet {
         self.address(10)
     }
 
+    /// The address of a home's gateway, fixed as well: what is paired with
+    /// it keeps it, and looks for it there when both start again.
+    pub fn home_gateway(self) -> Ipv4Addr {
+        self.address(11)
+    }
+
     /// The part the engine gives the other containers their addresses from.
     pub fn given_out(self) -> String {
         format!("{}/25", self.address(128))

@@ -516,6 +516,9 @@ impl Renderer<'_> {
                 .chain(sites(self.m, a).map(|s| a.name_of(&s.host)))
                 .collect();
         }
+        if c.role == Some(Role::Gateway) {
+            internal.ipv4_address = Some(self.network.home_gateway().to_string());
+        }
         let mut networks = BTreeMap::from([(INTERNAL, internal)]);
         if c.egress || !c.publish.is_empty() {
             networks.insert(EDGE, Attachment::default());
