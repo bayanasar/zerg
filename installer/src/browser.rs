@@ -2,7 +2,8 @@
 
 //! Asks the entry for pages as a person's browser would, with one
 //! difference: it believes the install's own certificate authority and no
-//! other. No proxy of the environment is used, since what it asks is on
+//! other, or, for an install that has none, the public ones that browsers
+//! believe. No proxy of the environment is used, since what it asks is on
 //! this machine.
 
 use std::net::IpAddr;
@@ -32,20 +33,24 @@ mod here {
     const LONGEST_PAGE: u64 = 4 * 1024 * 1024;
 
     pub struct Browser {
-        root: Certificate<'static>,
+        /// None for the public ones.
+        root: Option<Certificate<'static>>,
         crypto: Arc<rustls::crypto::CryptoProvider>,
     }
 
     impl Browser {
-        /// `ca` is the certificate it believes, as PEM.
-        pub fn new(ca: &str) -> Result<Browser, String> {
+        /// `ca` is the certificate it believes, as PEM, if not the public
+        /// ones.
+        pub fn new(ca: Option<&str>) -> Result<Browser, String> {
             // Its deprecation says that it has no key exchange that would
             // hold against a quantum computer. What is asked here does not
             // leave this machine.
             #[allow(deprecated)]
             let crypto = rustls::crypto::ring::default_provider();
             Ok(Browser {
-                root: Certificate::from_pem(ca.as_bytes())
+                root: ca
+                    .map(|ca| Certificate::from_pem(ca.as_bytes()))
+                    .transpose()
                     .map_err(|e| format!("the install's certificate could not be read: {e}"))?,
                 crypto: Arc::new(crypto),
             })
@@ -98,7 +103,10 @@ mod here {
                 .accept("text/html,*/*")
                 .tls_config(
                     TlsConfig::builder()
-                        .root_certs(RootCerts::new_with_certs(std::slice::from_ref(&self.root)))
+                        .root_certs(match &self.root {
+                            Some(root) => RootCerts::new_with_certs(std::slice::from_ref(root)),
+                            None => RootCerts::WebPki,
+                        })
                         .unversioned_rustls_crypto_provider(self.crypto.clone())
                         .build(),
                 )
@@ -127,12 +135,10 @@ mod here {
             })
         }
 
-        fn fingerprint(&self) -> String {
-            Sha256::digest(self.root.der())
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(":")
+        fn fingerprint(&self) -> Option<String> {
+            let digest = Sha256::digest(self.root.as_ref()?.der());
+            let bytes: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+            Some(bytes.join(":"))
         }
     }
 
@@ -178,7 +184,7 @@ mod here {
                     .unwrap();
                 String::from_utf8_lossy(&asked[..n]).into_owned()
             });
-            let page = Browser::new(CA)
+            let page = Browser::new(Some(CA))
                 .unwrap()
                 .ask(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -210,7 +216,7 @@ mod here {
             let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let end = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             let port = end.local_addr().unwrap().port();
-            let e = Browser::new(CA)
+            let e = Browser::new(Some(CA))
                 .unwrap()
                 .ask(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -223,9 +229,11 @@ mod here {
 
         #[test]
         fn a_fingerprint_is_written_as_the_systems_write_it() {
-            let f = Browser::new(CA).unwrap().fingerprint();
-            assert_eq!(f, include_str!("../tests/data/ca.fingerprint").trim());
-            assert!(Browser::new("not a certificate").is_err());
+            let f = Browser::new(Some(CA)).unwrap().fingerprint();
+            let known = include_str!("../tests/data/ca.fingerprint").trim();
+            assert_eq!(f.as_deref(), Some(known));
+            assert_eq!(Browser::new(None).unwrap().fingerprint(), None);
+            assert!(Browser::new(Some("not a certificate")).is_err());
         }
     }
 }
@@ -236,7 +244,7 @@ pub struct Browser;
 
 #[cfg(not(unix))]
 impl Browser {
-    pub fn new(_: &str) -> Result<Browser, String> {
+    pub fn new(_: Option<&str>) -> Result<Browser, String> {
         Err("this runs inside the Linux the services run in".into())
     }
 }
@@ -251,7 +259,7 @@ impl Web for Browser {
         Err("this runs inside the Linux the services run in".into())
     }
 
-    fn fingerprint(&self) -> String {
-        String::new()
+    fn fingerprint(&self) -> Option<String> {
+        None
     }
 }

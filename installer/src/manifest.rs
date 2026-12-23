@@ -669,6 +669,13 @@ impl Manifest {
         }
     }
 
+    /// Where the entry's certificates come from, if not from a public
+    /// authority.
+    pub fn own_authority(&self) -> Option<&Tls> {
+        let (_, entry) = self.with_role(Role::Entry)?;
+        entry.tls.as_ref()
+    }
+
     /// Everything a manifest must be before anything is made from it. All
     /// the faults are reported, not only the first.
     pub fn validate(&self) -> Result<(), String> {

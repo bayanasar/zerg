@@ -32,8 +32,8 @@ pub trait Web {
     /// redirect is answered as it is, not followed.
     fn ask(&self, at: IpAddr, url: &str, form: Option<&[(&str, &str)]>) -> Result<Page, String>;
     /// The SHA-256 fingerprint of the certificate it believes, as each
-    /// system shows it to a person.
-    fn fingerprint(&self) -> String;
+    /// system shows it to a person. None if it believes the public ones.
+    fn fingerprint(&self) -> Option<String>;
 }
 
 /// One thing that was looked at.
@@ -59,18 +59,18 @@ pub struct Verify<'a> {
     pub engine: &'a dyn Engine,
     pub blueprint: &'a Blueprint,
     pub web: &'a dyn Web,
-    /// The certificate browsers are told to trust, as PEM.
-    pub ca: &'a str,
+    /// The certificate browsers are told to trust, as PEM, if there is one.
+    pub ca: Option<&'a str>,
 }
 
-/// The public certificate of the install's own authority.
-pub fn ca(engine: &dyn Engine, b: &Blueprint) -> Result<String, String> {
+/// The public certificate of the install's own authority, if it has one.
+pub fn ca(engine: &dyn Engine, b: &Blueprint) -> Result<Option<String>, String> {
     let Some(path) = &b.entry.ca else {
-        return Err("this install has no certificate authority of its own".into());
+        return Ok(None);
     };
     let out = engine.exec(&b.entry.container, &["cat", path], b"")?;
     match out.ok() {
-        true => Ok(out.stdout),
+        true => Ok(Some(out.stdout)),
         false => Err(format!(
             "the install's certificate could not be read: {}",
             out.stderr.trim()
@@ -218,13 +218,20 @@ impl Verify<'_> {
             if page.status != 200 {
                 return Err(format!("it answers with the error {}", page.status));
             }
+            let Some(own) = self.ca else {
+                return Ok(());
+            };
             let ca = self.ask(&format!("{start}/ca.crt"), None)?;
-            if ca.status != 200 || !same(&ca.text, self.ca) {
+            if ca.status != 200 || !same(&ca.text, own) {
                 return Err("the certificate it gives is not this install's".into());
             }
             Ok(())
         };
-        Check::new(format!("{start} gives the certificate to trust"), look())
+        let what = match self.ca {
+            Some(_) => format!("{start} gives the certificate to trust"),
+            None => format!("{start} answers"),
+        };
+        Check::new(what, look())
     }
 
     /// The login names itself as the services know it, and has keys.
@@ -474,7 +481,7 @@ mod tests {
                 engine: &self.engine,
                 blueprint: &self.blueprint,
                 web: &self.entry,
-                ca: CA,
+                ca: Some(CA),
             }
         }
 

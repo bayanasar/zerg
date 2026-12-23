@@ -576,7 +576,7 @@ impl Web for Entry {
             .ok_or_else(|| format!("no page for {url}"))
     }
 
-    fn fingerprint(&self) -> String {
-        "AA:BB".into()
+    fn fingerprint(&self) -> Option<String> {
+        Some("AA:BB".into())
     }
 }

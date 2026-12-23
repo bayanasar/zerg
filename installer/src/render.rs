@@ -434,7 +434,7 @@ impl Renderer<'_> {
         }
         for name in c.role.map_or(&[][..], Role::generated_files) {
             let text = match *name {
-                "Caddyfile" => self.caddyfile(c)?,
+                "Caddyfile" => self.caddyfile()?,
                 "index.html" => crate::start_page::start_page(self.m, self.a),
                 "databases.sh" => self.databases_sh(),
                 "not-backed-up" => self.not_backed_up(),
@@ -666,7 +666,7 @@ impl Renderer<'_> {
     /// The entry's configuration. A route behind forward_auth is never
     /// written without it: with no forward_auth container to ask, this
     /// fails rather than let everyone through.
-    fn caddyfile(&self, entry: &Container) -> Result<String, String> {
+    fn caddyfile(&self) -> Result<String, String> {
         let (m, a) = (self.m, self.a);
         // Redirects to https are written out below, since Caddy's own do
         // not know the port the machine gives it. No HTTP/3: it would be
@@ -677,7 +677,8 @@ impl Renderer<'_> {
         // Each site names its issuer. A global `acme_ca` or `cert_issuer` is
         // not enough: Caddy still gives names under .internal, .local and the
         // like certificates of its own, unless the site sets an issuer.
-        let import = match &entry.tls {
+        let tls = m.own_authority();
+        let import = match tls {
             Some(tls) => {
                 s += &format!(
                     "\n(certificates) {{\n\ttls {{\n\t\tissuer acme {{\n\t\t\tdir {}\n\t\t\ttrusted_roots {}\n\t\t}}\n\t}}\n}}\n",
@@ -696,7 +697,7 @@ impl Renderer<'_> {
         };
         // The start page, and with it the certificate to trust, which a
         // computer that does not trust it yet can only get without https.
-        let ca = entry.tls.as_ref().and_then(|t| {
+        let ca = tls.and_then(|t| {
             let (dir, file) = t.acme_ca_root.rsplit_once('/')?;
             Some(format!(
                 "\thandle /ca.crt {{\n\

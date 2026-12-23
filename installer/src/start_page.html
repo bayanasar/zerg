@@ -20,6 +20,7 @@ code { font-size: .9em; overflow-wrap: anywhere; }
 <ul class="services">
 {{services}}
 </ul>
+{{#certificate}}
 
 <h2>The first time on this computer</h2>
 <p>If your browser says that the connection is not private, this computer does not know the certificate of these pages yet. An administrator may have set that up for all computers here; if not:</p>
@@ -41,5 +42,6 @@ code { font-size: .9em; overflow-wrap: anywhere; }
 <p>If Firefox still complains: <em>Settings</em>, <em>Privacy &amp; Security</em>, <em>View Certificates</em>, <em>Authorities</em>, <em>Import</em>. <em>View</em> shows the fingerprint.</p></details>
 </li>
 </ol>
+{{/certificate}}
 </body>
 </html>

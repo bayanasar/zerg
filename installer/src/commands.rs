@@ -43,8 +43,8 @@ fn say(text: &str) {
 
 /// The engine, on the project of that name.
 type EngineOf = dyn Fn(&str) -> Box<dyn Engine>;
-/// The way to the entry, believing the certificate given.
-type WebOf = dyn Fn(&str) -> Result<Box<dyn Web>, String>;
+/// The way to the entry, believing the certificate given, or public ones.
+type WebOf = dyn Fn(Option<&str>) -> Result<Box<dyn Web>, String>;
 
 /// The world outside, as the commands that change an install need it. The
 /// tests have one of their own.
@@ -377,13 +377,13 @@ impl Outside {
         let mut link = apply.bring_up(&[])?;
 
         let ca = verify::ca(engine, blueprint)?;
-        let web = (self.web)(&ca)?;
+        let web = (self.web)(ca.as_deref())?;
         let look = Verify {
             dir: install.dir(),
             engine,
             blueprint,
             web: &*web,
-            ca: &ca,
+            ca: ca.as_deref(),
         };
         say("Checking that every page answers");
         let start = Instant::now();
@@ -479,7 +479,7 @@ impl Outside {
                     "Open {} on it: the page has the certificate, and the steps for\n\
                      each system. Its SHA-256 fingerprint is\n  {}",
                     blueprint.answers.start_url(),
-                    web.fingerprint()
+                    web.fingerprint().unwrap_or_default()
                 ),
             );
         }
@@ -597,13 +597,13 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
     let ca = verify::ca(&i.engine, &i.blueprint).map_err(|e| {
         format!("the entry does not run, so nothing can be reached: {e}\n`zerg apply` starts it, and says why it does not start")
     })?;
-    let browser = Browser::new(&ca)?;
+    let browser = Browser::new(ca.as_deref())?;
     let v = Verify {
         dir: i.install.dir(),
         engine: &i.engine,
         blueprint: &i.blueprint,
         web: &browser,
-        ca: &ca,
+        ca: ca.as_deref(),
     };
     let mut checks = v.all(&i.secrets);
     if !skip_names {
@@ -615,10 +615,11 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
             Some(why) => format!("  NOT SO  {}:\n{}", c.what, indented(&indented(why))),
         });
     }
-    say(&format!(
-        "The fingerprint (SHA-256) of the certificate each computer must trust:\n  {}",
-        browser.fingerprint()
-    ));
+    if let Some(fingerprint) = browser.fingerprint() {
+        say(&format!(
+            "The fingerprint (SHA-256) of the certificate each computer must trust:\n  {fingerprint}"
+        ));
+    }
     if i.install.answers()? != i.blueprint.answers {
         say("answers.yaml was changed since: `zerg apply` brings the install in line with it.");
     }
