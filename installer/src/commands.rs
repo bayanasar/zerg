@@ -680,8 +680,8 @@ impl Outside {
         let say = &self.say;
         const ONCE: &str = "It works once, for ten minutes, and has the say in your home: show it to no one.\nAnother, at any time: `zerg link`.";
         let link = home.link(engine, person)?;
+        let path = install.dir().join(SETUP_LINK_FILE);
         if !self.seen {
-            let path = install.dir().join(SETUP_LINK_FILE);
             files::write(&path, &format!("{}\n", link.url), Mode::Private)?;
             say(&format!(
                 "\nThe link that lets your first device in is in {}\n{ONCE}",
@@ -689,6 +689,8 @@ impl Outside {
             ));
             return Ok(());
         }
+        // One from before opens nothing any more.
+        let _ = fs::remove_file(&path);
         say(&format!(
             "\nThen, on the device you want to look after your home with, open this link, or\n\
              scan the code:\n\n  {}\n\n{}{ONCE}\n\n\
@@ -1511,8 +1513,13 @@ mod tests {
         let path = m.dir.join(SETUP_LINK_FILE);
         assert!(said.contains(&path.display().to_string()), "{said}");
         assert!(!files::others_may(&path));
-        let link = fs::read_to_string(path).unwrap();
+        let link = fs::read_to_string(&path).unwrap();
         assert!(setup_link(&link).is_some(), "{link}");
+        // The next one is shown to someone, and the old one is not left.
+        m.seen = true;
+        m.apply(None).unwrap();
+        assert!(setup_link(&m.said()).is_some(), "{}", m.said());
+        assert!(!path.exists());
     }
 
     #[test]

@@ -87,6 +87,8 @@ fn me() -> (u32, u32) {
     fs::metadata("/proc/self").map_or((0, 0), |m| (m.uid(), m.gid()))
 }
 
+/// An install runs on Linux alone, and nothing is to run as root: elsewhere
+/// this only has to answer, and [`whose_is`] makes nobody of it.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn me() -> (u32, u32) {
     (0, 0)
