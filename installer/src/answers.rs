@@ -533,7 +533,7 @@ pub fn normal_absolute(p: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-fn under(a: &str, b: &str) -> bool {
+pub fn under(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/"))
 }
 

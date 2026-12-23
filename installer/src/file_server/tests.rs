@@ -543,6 +543,28 @@ fn root_never_works_on_the_files_as_root() {
 }
 
 #[test]
+fn a_share_without_any_of_the_files_is_not_taken() {
+    let said = "near /volume1\nthere yes\nowner ana\nmount /volume1\ntype ext4\nfree 9000000\n";
+    let there = Says(vec![("folder", output(0, said, ""))]);
+    let login = Login {
+        address: "nas.local".into(),
+        port: 22,
+        account: "ana".into(),
+    };
+    let server = FileServer::of(login, "ssh-ed25519 AAAA".into());
+    for (first, taken) in [
+        ("/volume2/films\n/volume1/pub", "/volume1/pub"),
+        ("/volume1/pubs\n/volume1", "/volume1"),
+        ("/volume1\u{20}x\n/volume1/pub/books", "/volume1/pub/books"),
+    ] {
+        let typed = format!("/volume1/pub\n/mnt/nas\n{first}\n");
+        let mut out = Vec::new();
+        let a = agree(&mut typed.as_bytes(), &mut out, &there, &server, &MACHINE).unwrap();
+        assert_eq!(a.share.unwrap().there, taken);
+    }
+}
+
+#[test]
 fn what_is_kept_of_it_is_held_to_what_was_asked() {
     let login = Login {
         address: "nas.local".into(),

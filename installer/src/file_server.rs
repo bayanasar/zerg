@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::answers::{ask_until, plain, Share};
+use crate::answers::{ask_until, plain, under, Share};
 use crate::engine::Engine;
 use crate::facts::scrub;
 use crate::files;
@@ -333,17 +333,17 @@ pub fn agree(
     .map_err(e)?;
     let share = match here {
         None => None,
-        Some(here) => Some(Share {
-            there: ask_until(
-                input,
-                output,
-                "Which folder of the file server that is",
-                was.map_or("", |s| s.there.as_str()),
-                plain,
-            )
-            .map_err(e)?,
-            here,
-        }),
+        Some(here) => {
+            // Books are chosen among what the drive has, by the names there.
+            let meets = |s: &str| match plain(s)? {
+                there if under(&there, &folder) || under(&folder, &there) => Ok(there),
+                _ => Err("the folder for your files, one in it, or one that it is in"),
+            };
+            let was = was.map_or("", |s| s.there.as_str());
+            let question = "Which folder of the file server that is";
+            let there = ask_until(input, output, question, was, meets).map_err(e)?;
+            Some(Share { here, there })
+        }
     };
     let program = match before {
         // It is where it was put.
