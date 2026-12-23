@@ -570,6 +570,26 @@ pub struct Asking {
     pub image_of: Option<String>,
 }
 
+/// Asks which edition it is to be.
+pub fn ask_tier(input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<Tier> {
+    writeln!(
+        output,
+        "\nThere are two editions:\n  \
+         home     your household's own pub: its files, chat, and who may use what\n  \
+         company  a team's workplace: chat, meetings, a wiki, files, and one login for all"
+    )?;
+    ask_until(input, output, "Which one: home or company", "home", edition)
+}
+
+/// An edition by the word a person has for it.
+pub fn edition(s: &str) -> Result<Tier, &'static str> {
+    match s {
+        "home" => Ok(Tier::Home),
+        "company" | "base" => Ok(Tier::Base),
+        _ => Err("home or company"),
+    }
+}
+
 /// Asks what a home has to answer. Whoever answers may never have run a
 /// server: each question is one they know the answer to, and what follows
 /// from it is worked out.

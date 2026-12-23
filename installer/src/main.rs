@@ -4,7 +4,8 @@
 //! rollback. `preflight` reads the machine and changes nothing; `plan` says
 //! what an install would change; `setup` asks the questions, does both, and
 //! goes on to `apply` if the person agrees, which brings the services up and
-//! waits until they work. `backup` and `restore` are for the day the machine
+//! waits until they work. `install` is `setup` for someone who only knows
+//! that they want it, and asks which edition first. `backup` and `restore` are for the day the machine
 //! is lost.
 
 // On Windows the program makes the plan and stops there: what brings an
@@ -43,7 +44,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use answers::Answers;
+use answers::{Answers, Tier};
 use commands::Passphrase;
 use facts::Facts;
 use manifest::Manifest;
@@ -68,9 +69,16 @@ struct Cli {
 /// The directory of an install: its answers, its settings and its secrets.
 #[derive(Args)]
 struct Dir {
-    /// The directory of the install.
-    #[arg(long, default_value = ".")]
-    dir: PathBuf,
+    /// The directory of the install: if not given, this one, or where
+    /// `zerg install` put it.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+}
+
+impl Dir {
+    fn path(self) -> PathBuf {
+        commands::dir(self.dir)
+    }
 }
 
 #[derive(Args)]
@@ -89,6 +97,22 @@ impl Secret {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Install Zerg on this machine: ask a few questions, show what it will
+    /// do, and do it if you agree.
+    ///
+    /// Run it again at any time: it finishes what was stopped, and keeps
+    /// what is there.
+    Install {
+        /// Which edition: home, or company. It asks if this is not given.
+        #[arg(value_parser = edition)]
+        edition: Option<Tier>,
+        /// The directory for its settings and secrets: if not given,
+        /// /etc/zerg, or `zerg` in your home directory if you are not root.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[command(flatten)]
+        secret: Secret,
+    },
     /// Ask the questions, show the plan, and install if you agree.
     ///
     /// Writes answers.yaml, facts.json and plan.yaml. Run it again to
@@ -216,6 +240,11 @@ enum Cmd {
     },
 }
 
+/// An edition, as the command line has it.
+fn edition(s: &str) -> Result<Tier, String> {
+    answers::edition(s).map_err(|e| format!("it is {e}"))
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(code) => ExitCode::from(code),
@@ -228,11 +257,18 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> Result<u8, String> {
     match cmd {
-        Cmd::Setup { dir, secret } => commands::setup(&dir.dir, &secret.passphrase()),
-        Cmd::Apply { dir, secret } => commands::apply(&dir.dir, &secret.passphrase()),
-        Cmd::Verify { dir, skip_names } => commands::verify(&dir.dir, skip_names),
-        Cmd::Rollback { dir } => commands::rollback(&dir.dir),
-        Cmd::Backup { dir, new, secret } => commands::backup(&dir.dir, new, &secret.passphrase()),
+        Cmd::Install {
+            edition,
+            dir,
+            secret,
+        } => commands::install(dir, edition, &secret.passphrase()),
+        Cmd::Setup { dir, secret } => commands::setup(&dir.path(), None, &secret.passphrase()),
+        Cmd::Apply { dir, secret } => commands::apply(&dir.path(), &secret.passphrase()),
+        Cmd::Verify { dir, skip_names } => commands::verify(&dir.path(), skip_names),
+        Cmd::Rollback { dir } => commands::rollback(&dir.path()),
+        Cmd::Backup { dir, new, secret } => {
+            commands::backup(&dir.path(), new, &secret.passphrase())
+        }
         Cmd::Restore {
             from,
             list,
@@ -256,8 +292,8 @@ fn run(cmd: Cmd) -> Result<u8, String> {
             },
             &secret.passphrase(),
         ),
-        Cmd::Passphrase { dir, secret } => commands::passphrase(&dir.dir, &secret.passphrase()),
-        Cmd::AdminLink { dir } => commands::admin_link(&dir.dir),
+        Cmd::Passphrase { dir, secret } => commands::passphrase(&dir.path(), &secret.passphrase()),
+        Cmd::AdminLink { dir } => commands::admin_link(&dir.path()),
         Cmd::Preflight { out, egress } => {
             announce(&egress);
             let facts = probe::preflight(&egress);

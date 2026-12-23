@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::answers::{tag, Answers, Landing, Reach};
+use crate::answers::{self, tag, Answers, Landing, Reach};
 use crate::facts::{scrub, Containers, Facts, FACTS_VERSION};
 use crate::manifest::{Manifest, Role};
 
@@ -644,6 +644,39 @@ impl Plan {
             .collect()
     }
 
+    /// The same for a household: where things will be, and not how.
+    pub fn summary_of_a_home(&self, a: &Answers, home: &answers::Home) -> String {
+        let mut s = format!(
+            "\nWhat it will do on this machine:\n\n  \
+             The page for every day        {}\n  \
+             The page for who may use it   {}\n  \
+             Your files                    {}\n  \
+             What it keeps for itself      {}\n  \
+             A copy of that, every day     {}\n\n\
+             It runs in Docker, apart from your other programs, and starts with the machine.\n",
+            a.public_url("pub"),
+            a.public_url("setup"),
+            home.folder,
+            a.data_dir,
+            a.backup_dir,
+        );
+        let of = |blocking: bool| -> String {
+            let all = self.findings.iter();
+            all.filter(|f| (f.level == Level::Blocker) == blocking)
+                .map(|f| format!("  - {}\n", f.message))
+                .collect()
+        };
+        for (what, said) in [
+            ("This has to be mended first", of(true)),
+            ("To know before", of(false)),
+        ] {
+            if !said.is_empty() {
+                s += &format!("\n{what}:\n{said}");
+            }
+        }
+        s
+    }
+
     /// A summary for a person to read.
     pub fn summary(&self) -> String {
         let mut s = String::new();
@@ -1086,6 +1119,15 @@ pub(crate) mod tests {
         let p = plan_a_home(&f, &a);
         assert!(p.ready, "{:?}", p.findings);
         assert!(p.changes.directories.contains(&"/srv/pub".to_string()));
+        let said = p.summary_of_a_home(&a, a.home.as_ref().unwrap());
+        for what in [
+            "https://pub-home.local",
+            "https://setup-home.local",
+            "/srv/pub",
+            "/srv/zerg-backup",
+        ] {
+            assert!(said.contains(what), "{what}: {said}");
+        }
         a.home.as_mut().unwrap().owner = None;
         let p = plan_a_home(&f, &a);
         assert!(!p.ready);

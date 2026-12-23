@@ -10,7 +10,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::answers::{self, Answers, Asking};
+use crate::answers::{self, Answers, Asking, Tier};
 use crate::apply::{pick_network, Apply, TELL};
 use crate::backup::{self, Restore};
 use crate::blueprint::Blueprint;
@@ -193,16 +193,73 @@ fn asking(facts: &Facts, manifest: &Manifest) -> Asking {
     }
 }
 
-pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
+/// Where an install is when nobody says: here, if one is here, and
+/// otherwise where `zerg install` puts it, if one is there.
+pub fn dir(given: Option<PathBuf>) -> PathBuf {
+    let here = PathBuf::from(".");
+    given.unwrap_or_else(|| {
+        let usual = usual_dir();
+        match !here.join(install::ANSWERS).exists() && usual.join(install::ANSWERS).exists() {
+            true => usual,
+            false => here,
+        }
+    })
+}
+
+/// Where an install's settings and secrets go if nobody says: where a
+/// machine's own are, for who may write there.
+fn usual_dir() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !files::is_root() => Path::new(&home).join("zerg"),
+        _ => "/etc/zerg".into(),
+    }
+}
+
+/// `zerg install`: which edition, and then as [`setup`].
+pub fn install(
+    dir: Option<PathBuf>,
+    tier: Option<Tier>,
+    passphrase: &Passphrase,
+) -> Result<u8, String> {
+    unix_only()?;
+    let dir = dir.unwrap_or_else(|| {
+        let here = PathBuf::from(".");
+        match here.join(install::ANSWERS).exists() {
+            true => here,
+            false => usual_dir(),
+        }
+    });
+    let tier = match (tier, install::answers(&dir)?) {
+        (Some(tier), _) => tier,
+        (None, Some(before)) => before.tier,
+        (None, None) => answers::ask_tier(&mut io::stdin().lock(), &mut io::stderr())
+            .map_err(|e| format!("install: {e}"))?,
+    };
+    setup(&dir, Some(tier), passphrase)
+}
+
+pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<u8, String> {
     let before = install::answers(dir)?;
     let known = before.is_some();
-    let before = before.unwrap_or_default();
+    let before = match (before, tier) {
+        (Some(before), Some(tier)) if before.tier != tier => {
+            return Err(format!(
+                "{} has an install of the {} edition: name another directory with --dir",
+                dir.display(),
+                before.tier.name()
+            ))
+        }
+        (Some(before), _) => before,
+        (None, tier) => Answers::of(tier.unwrap_or(Tier::Base)),
+    };
     let manifest = release::manifest(before.tier)?;
     let engine = |a: &Answers| Docker::new(dir, &a.project);
     // Nothing is tried on the network until the answers say what the
     // install needs to reach.
     let mut facts = look(&before, known.then(|| engine(&before)).as_ref(), &[]);
-    eprint!("{}", crate::facts_summary(&facts));
+    if before.home.is_none() {
+        eprint!("{}", crate::facts_summary(&facts));
+    }
     let mut answers = answers::ask(
         &mut io::stdin().lock(),
         &mut io::stderr(),
@@ -230,13 +287,27 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     ] {
         files::write(&dir.join(name), &text, Mode::Private)?;
     }
-    eprint!("{}", plan.summary());
-    say(&format!(
-        "Wrote answers.yaml, facts.json and plan.yaml in {}. The same plan again:\n  zerg plan --facts facts.json --answers answers.yaml",
-        dir.display()
-    ));
+    match &answers.home {
+        Some(home) => {
+            eprint!("{}", plan.summary_of_a_home(&answers, home));
+            say(&format!("\nYour answers are kept in {}.", dir.display()));
+        }
+        None => {
+            eprint!("{}", plan.summary());
+            say(&format!(
+                "Wrote answers.yaml, facts.json and plan.yaml in {}. The same plan again:\n  zerg plan --facts facts.json --answers answers.yaml",
+                dir.display()
+            ));
+        }
+    }
+    let command = match answers.home {
+        Some(_) => "zerg install",
+        None => "zerg setup",
+    };
     if !plan.ready {
-        say("Mend what blocks it, and run `zerg setup` or `zerg apply` again.");
+        say(&format!(
+            "Mend what blocks it, and run `{command}` or `zerg apply` again."
+        ));
         return Ok(BLOCKED);
     }
     if unix_only().is_err() {
@@ -249,9 +320,12 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     )
     .map_err(|e| format!("setup: {e}"))?;
     match now {
-        true => apply(dir, passphrase),
+        true => apply_as(dir, passphrase, answers.home.is_some()),
         false => {
-            say("Nothing is installed yet: `zerg apply` does it, from this directory.");
+            say(match answers.home {
+                Some(_) => "Nothing is installed yet: `zerg install` goes on from here.",
+                None => "Nothing is installed yet: `zerg apply` does it, from this directory.",
+            });
             Ok(0)
         }
     }
@@ -268,6 +342,11 @@ fn look_up_names(facts: &mut Facts, answers: &Answers, manifest: &Manifest) {
 // ---------------------------------------------------------------- apply
 
 pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
+    apply_as(dir, passphrase, false)
+}
+
+/// The same, where what there is to know before may have been `shown`.
+fn apply_as(dir: &Path, passphrase: &Passphrase, shown: bool) -> Result<u8, String> {
     let install = open(dir)?;
     let answers = install.answers()?;
     let outside = Outside::real(install.dir());
@@ -285,7 +364,9 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     let mut facts = look(&answers, Some(&engine), &egress);
     look_up_names(&mut facts, &answers, &manifest);
     let plan = plan::plan(&facts, &answers, &manifest)?;
-    eprint!("{}", plan.concerns());
+    if !(shown && plan.ready) {
+        eprint!("{}", plan.concerns());
+    }
     if !plan.ready {
         say("Nothing was changed. Mend this, and run `zerg apply` again.");
         return Ok(BLOCKED);

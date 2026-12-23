@@ -68,6 +68,17 @@ pub fn make_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this program may do everything on the machine.
+#[cfg(unix)]
+pub fn is_root() -> bool {
+    me().0 == 0
+}
+
+#[cfg(not(unix))]
+pub fn is_root() -> bool {
+    false
+}
+
 /// Who runs this program, as `(uid, gid)`: the owner of what it just made,
 /// since what asks the system itself is not in the standard library.
 #[cfg(target_os = "linux")]
