@@ -203,13 +203,16 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     // install needs to reach.
     let mut facts = look(&before, known.then(|| engine(&before)).as_ref(), &[]);
     eprint!("{}", crate::facts_summary(&facts));
-    let answers = answers::ask(
+    let mut answers = answers::ask(
         &mut io::stdin().lock(),
         &mut io::stderr(),
         &asking(&facts, &manifest),
         before,
     )
     .map_err(|e| format!("setup: {e}"))?;
+    if let Some(home) = &mut answers.home {
+        home.files_user = files::whose(Path::new(&home.folder));
+    }
     if let Some(endpoint) = answers.model_provider.endpoint() {
         crate::announce(&[endpoint.to_string()]);
         facts

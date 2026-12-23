@@ -68,6 +68,55 @@ pub fn make_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Who runs this program, as `(uid, gid)`: the owner of what it just made,
+/// since what asks the system itself is not in the standard library.
+#[cfg(target_os = "linux")]
+fn me() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").map_or((0, 0), |m| (m.uid(), m.gid()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn me() -> (u32, u32) {
+    (0, 0)
+}
+
+/// Whose a folder of a household's files is, as `uid:gid`: its owner's, or
+/// for one that is not there yet, that of what it will be in. Nothing in a
+/// container is to run as root: where root is all there is to find, it is
+/// who ran this with sudo, or nobody of the machine's.
+#[cfg(unix)]
+pub fn whose(folder: &Path) -> String {
+    let sudo = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
+    let asked = sudo("SUDO_UID").zip(sudo("SUDO_GID"));
+    whose_is(folder, asked.unwrap_or_else(me))
+}
+
+#[cfg(unix)]
+fn whose_is(folder: &Path, asked: (u32, u32)) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let there = folder.ancestors().find_map(|d| fs::metadata(d).ok());
+    anyone_but_root(there.map(|m| (m.uid(), m.gid())), asked)
+}
+
+/// The first of the two that is not root.
+#[cfg(unix)]
+fn anyone_but_root(there: Option<(u32, u32)>, asked: (u32, u32)) -> String {
+    /// Of no account that a system gives out, or another container here has.
+    const NOBODYS: (u32, u32) = (10005, 10005);
+    let (uid, gid) = [there, Some(asked)]
+        .into_iter()
+        .flatten()
+        .find(|(uid, _)| *uid != 0)
+        .unwrap_or(NOBODYS);
+    format!("{uid}:{gid}")
+}
+
+#[cfg(not(unix))]
+pub fn whose(_: &Path) -> String {
+    "1000:1000".into()
+}
+
 /// Has `path` hold `text`, readable as `mode` says. Returns whether that
 /// changed anything.
 pub fn write(path: &Path, text: &str, mode: Mode) -> Result<bool, String> {
@@ -330,5 +379,24 @@ mod tests {
         write(&p, "whole", Mode::Private).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "whole");
         assert!(!part_of(&p).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_its_owners_or_that_of_what_it_will_be_in() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Scratch::new("files-whose");
+        let m = fs::metadata(&*dir).unwrap();
+        let mine = format!("{}:{}", m.uid(), m.gid());
+        if m.uid() != 0 {
+            assert_eq!(whose_is(&dir, (7, 8)), mine);
+            assert_eq!(whose_is(&dir.join("not/there/yet"), (7, 8)), mine);
+        }
+        // Root's: it is for who asked, and never for root.
+        let of = anyone_but_root;
+        assert_eq!(of(Some((5, 6)), (7, 8)), "5:6");
+        assert_eq!(of(Some((0, 0)), (7, 8)), "7:8");
+        assert_eq!(of(Some((0, 0)), (0, 0)), "10005:10005");
+        assert_eq!(of(None, (0, 6)), "10005:10005");
     }
 }

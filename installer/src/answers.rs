@@ -570,6 +570,174 @@ pub struct Asking {
     pub image_of: Option<String>,
 }
 
+/// Asks what a home has to answer. Whoever answers may never have run a
+/// server: each question is one they know the answer to, and what follows
+/// from it is worked out.
+fn ask_home(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    about: &Asking,
+    before: Answers,
+) -> std::io::Result<Answers> {
+    let d = before;
+    let mut a = d.clone();
+    let mut home = d.home.clone().unwrap_or_default();
+    let text = |s: &str| person_text(s).then(|| s.to_string()).ok_or(PERSON_TEXT);
+    let owner = home.owner.clone();
+    let called = ask_until(
+        input,
+        output,
+        "\nYour name, as the others at home know it",
+        owner.as_ref().map_or("", |o| o.called.as_str()),
+        text,
+    )?;
+    let name = match owner.map(|o| o.name).or_else(|| in_small_letters(&called)) {
+        Some(name) => name,
+        None => ask_until(
+            input,
+            output,
+            "The same in the letters a to z, for the home's own records",
+            "",
+            |s| household_name(s).then(|| s.to_string()).ok_or(NAME),
+        )?,
+    };
+    home.owner = Some(Owner { name, called });
+
+    writeln!(
+        output,
+        "\npub keeps what you give it in a folder of this machine, best on a disk with room\n\
+         to grow. It sees nothing else of what is here."
+    )?;
+    home.folder = ask_until(
+        input,
+        output,
+        "Folder for your files",
+        &home.folder,
+        absolute,
+    )?;
+
+    writeln!(
+        output,
+        "\nWhere do you want to use it?\n  \
+         home      on your home's own WiFi. Nothing else is needed.\n  \
+         anywhere  on the way as well. It takes a name of your own on the internet, like\n            \
+         home.example.com, which costs a few dollars a year."
+    )?;
+    let reach = ask_until(
+        input,
+        output,
+        "home or anywhere",
+        match home.reach {
+            Reach::Home => "home",
+            Reach::Anywhere => "anywhere",
+        },
+        |s| match s {
+            "home" => Ok(Reach::Home),
+            "anywhere" => Ok(Reach::Anywhere),
+            _ => Err("home or anywhere"),
+        },
+    )?;
+    let kept = (reach == home.reach).then_some(d.portal_domain.as_str());
+    home.reach = reach;
+    a.portal_domain = match reach {
+        Reach::Home => kept.unwrap_or("home.local").to_string(),
+        Reach::Anywhere => ask_until(
+            input,
+            output,
+            "Your name on the internet",
+            kept.unwrap_or_default(),
+            |s| match valid_domain(s) {
+                true => {
+                    home_domain(&s.to_ascii_lowercase(), reach).map(|()| s.to_ascii_lowercase())
+                }
+                false => Err("a name like home.example.com"),
+            },
+        )?,
+    };
+    a.home = Some(home);
+
+    writeln!(
+        output,
+        "\nEvery day it copies who is in the household, their devices, chat and every setting.\n\
+         Best on another disk, so that not both are lost at once. Your files in the folder\n\
+         above are not copied: they are yours to back up."
+    )?;
+    a.backup_dir = ask_until(
+        input,
+        output,
+        "Folder for the copies",
+        &d.backup_dir,
+        absolute,
+    )?;
+    ask_image(
+        input,
+        output,
+        about,
+        &d,
+        &mut a,
+        "The image of pub that you built (images/pub/README.md says how)",
+    )?;
+    ask_ports(input, output, about, &d, &mut a)?;
+    checked(output, a)
+}
+
+/// A name as the household's records take it, from what someone is called;
+/// none if that is not written in the letters a to z.
+fn in_small_letters(called: &str) -> Option<String> {
+    if !called.is_ascii() {
+        return None;
+    }
+    let words = called.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    let name = words.join("-").to_ascii_lowercase();
+    household_name(&name).then_some(name)
+}
+
+/// The image only the person can name, if there is one.
+fn ask_image(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    about: &Asking,
+    before: &Answers,
+    a: &mut Answers,
+    question: &str,
+) -> std::io::Result<()> {
+    if let Some(container) = &about.image_of {
+        let image = ask_until(
+            input,
+            output,
+            question,
+            before.images.get(container).map_or("", String::as_str),
+            |s| valid_image(s).then(|| s.to_string()).ok_or(IMAGE),
+        )?;
+        a.images.insert(container.clone(), image);
+    }
+    Ok(())
+}
+
+fn ask_ports(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    about: &Asking,
+    before: &Answers,
+    a: &mut Answers,
+) -> std::io::Result<()> {
+    let d = &before.entry;
+    a.entry.https_port = ask_port(input, output, "https", d.https_port, about, &[])?;
+    let not = [a.entry.https_port];
+    a.entry.http_port = ask_port(input, output, "http", d.http_port, about, &not)?;
+    Ok(())
+}
+
+/// The answers, if they go together.
+fn checked(output: &mut impl Write, a: Answers) -> std::io::Result<Answers> {
+    if let Err(e) = a.check() {
+        writeln!(output, "{e}")?;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
+    }
+    Ok(a)
+}
+
 /// Asks each question on `output`, reading answers from `input`. An empty
 /// line keeps the answer shown in brackets: the default, or on another run
 /// what was answered before. A wrong answer is asked again.
@@ -579,6 +747,9 @@ pub fn ask(
     about: &Asking,
     before: Answers,
 ) -> std::io::Result<Answers> {
+    if before.tier == Tier::Home {
+        return ask_home(input, output, about, before);
+    }
     let d = before;
     let mut a = d.clone();
     a.portal_domain = ask_until(
@@ -669,25 +840,15 @@ pub fn ask(
             },
         )?;
     }
-    if let Some(container) = &about.image_of {
-        let image = ask_until(
-            input,
-            output,
-            "The login's image, with its exact version (like registry.example.com/lair:1.0)",
-            d.images.get(container).map_or("", String::as_str),
-            |s| valid_image(s).then(|| s.to_string()).ok_or(IMAGE),
-        )?;
-        a.images.insert(container.clone(), image);
-    }
-    a.entry.https_port = ask_port(input, output, "https", d.entry.https_port, about, &[])?;
-    a.entry.http_port = ask_port(
+    ask_image(
         input,
         output,
-        "http",
-        d.entry.http_port,
         about,
-        &[a.entry.https_port],
+        &d,
+        &mut a,
+        "The login's image, with its exact version (like registry.example.com/lair:1.0)",
     )?;
+    ask_ports(input, output, about, &d, &mut a)?;
     a.license_file = ask_until(
         input,
         output,
@@ -695,11 +856,7 @@ pub fn ask(
         d.license_file.as_deref().unwrap_or_default(),
         |s| Ok::<_, &str>((!s.is_empty()).then(|| s.to_string())),
     )?;
-    if let Err(e) = a.check() {
-        writeln!(output, "{e}")?;
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
-    }
-    Ok(a)
+    checked(output, a)
 }
 
 /// The entry's port, asked only when another program holds the one wanted.
@@ -1147,6 +1304,60 @@ mod tests {
 
     fn at_home() -> Answers {
         Answers::of(Tier::Home)
+    }
+
+    #[test]
+    fn a_home_takes_a_name_and_yes_to_the_rest() {
+        let (a, out) = asked("Ana Maria\n\n\n\n", &Asking::default(), at_home());
+        let home = a.home.clone().unwrap();
+        assert_eq!(
+            home.owner,
+            Some(Owner {
+                name: "ana-maria".into(),
+                called: "Ana Maria".into()
+            })
+        );
+        assert_eq!(home.reach, Reach::Home);
+        assert_eq!(home.folder, "/srv/pub");
+        assert_eq!(a.public_url("pub"), "https://pub-home.local");
+        // In the words of someone who never ran a server.
+        for word in [
+            "DNS",
+            "domain",
+            "port",
+            "TCP",
+            "certificate",
+            "container",
+            "IP ",
+        ] {
+            assert!(!out.contains(word), "{word}: {out}");
+        }
+        // Asked again, it keeps what was answered.
+        let again = asked("\n\n\n\n", &Asking::default(), a.clone()).0;
+        assert_eq!(again, a);
+        // Their name in the records stays, whatever they are called now.
+        let called = asked("Mia\n\n\n\n", &Asking::default(), a).0;
+        assert_eq!(called.home.unwrap().owner.unwrap().name, "ana-maria");
+    }
+
+    #[test]
+    fn a_name_in_other_letters_is_asked_for_in_these() {
+        let (a, out) = asked("娜娜\nNana\nnana\n\n\n\n", &Asking::default(), at_home());
+        assert_eq!(a.home.unwrap().owner.unwrap().name, "nana");
+        assert!(out.contains("that must be 1 to 64 small letters"), "{out}");
+    }
+
+    #[test]
+    fn a_home_reached_from_anywhere_needs_a_name_of_its_own() {
+        let lines = "Ana\n\nanywhere\nhome.local\nhome\nHome.example.com\n\n";
+        let (a, out) = asked(lines, &Asking::default(), at_home());
+        assert_eq!(a.public_url("setup"), "https://setup.home.example.com");
+        assert_eq!(out.matches("that must be a").count(), 2, "{out}");
+        assert!(!a.own_certificates() && !a.local_names());
+        // Back at home, it has the name that needs nothing.
+        let back = asked("\n\nhome\n\n", &Asking::default(), a).0;
+        assert_eq!(back.portal_domain, "home.local");
+        assert!(back.own_certificates() && back.local_names());
     }
 
     #[test]
