@@ -101,6 +101,10 @@ pub struct Network {
     pub proxy: BTreeMap<String, String>,
     /// Whether each `host:port` asked for could be reached over TCP.
     pub egress: BTreeMap<String, bool>,
+    /// Where each name that was looked up leads; none for one that is not
+    /// known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

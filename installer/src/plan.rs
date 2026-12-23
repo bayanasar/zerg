@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::answers::{tag, Answers, Landing};
+use crate::answers::{tag, Answers, Landing, Reach};
 use crate::facts::{scrub, Containers, Facts, FACTS_VERSION};
 use crate::manifest::{Manifest, Role};
 
@@ -267,6 +267,11 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
                 "nobody has the say in this home yet: `zerg setup` asks who does".into(),
             );
         }
+        if home.reach == Reach::Anywhere {
+            for (level, message) in names(facts, answers, manifest) {
+                add(level, "names", message);
+            }
+        }
     }
     for container in manifest.images_missing(answers) {
         add(
@@ -404,6 +409,85 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
         },
     })
 }
+
+/// What is to be done about the names of a home that is reached from
+/// anywhere. Certificates are only given for a name that leads here, so all
+/// of them have to before anything is started; and where another machine has
+/// the one that is kept for previews, it could show a page as if it were
+/// this home's.
+fn names(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Vec<(Level, String)> {
+    let led = |name: &str| facts.network.names.get(name);
+    let mut wrong = Vec::new();
+    let mine = led(&answers.portal_domain).cloned().unwrap_or_default();
+    let unknown: Vec<String> = manifest
+        .names(answers)
+        .into_iter()
+        .filter(|name| led(name).is_none_or(|to| to.is_empty()))
+        .collect();
+    let domain = &answers.portal_domain;
+    if !unknown.is_empty() {
+        wrong.push((
+            Level::Blocker,
+            format!(
+                "{} not known on the internet yet. Where you got the name {domain}, have it, and *.{domain}, lead to your home's address on the internet: that page has a place for it, called DNS or records. Your router's own page, or your provider, says which address that is. It can take an hour until it is known everywhere",
+                match unknown.as_slice() {
+                    [one] => format!("{one} is"),
+                    all => format!("{} are", all.join(", ")),
+                }
+            ),
+        ));
+    }
+    let others = |name: &str| led(name).filter(|to| !to.is_empty() && **to != mine);
+    if unknown.is_empty() {
+        for name in manifest.names(answers) {
+            if let Some(to) = others(&name) {
+                wrong.push((
+                    Level::Blocker,
+                    format!(
+                        "{name} leads to {}, and {domain} to {}: have both lead to your home",
+                        to.join(" and "),
+                        mine.join(" and ")
+                    ),
+                ));
+            }
+        }
+        wrong.push((
+            Level::Note,
+            format!(
+                "{domain} leads to {}. On your router's own page, have it send what comes in on ports 80 and 443 to this machine (often called port forwarding): people come in there, and Let's Encrypt, which gives the certificates, looks there",
+                mine.join(" and ")
+            ),
+        ));
+    }
+    let preview = answers.name_of(PREVIEW);
+    if let (Some(to), false) = (others(&preview), mine.is_empty()) {
+        wrong.push((
+            Level::Blocker,
+            format!(
+                "{preview} is kept for showing a change before it is made, and leads to {}, which is not your home: take that out",
+                to.join(" and ")
+            ),
+        ));
+    }
+    wrong
+}
+
+/// The names a home that is reached from anywhere is looked up under, before
+/// its plan is made.
+pub fn names_to_look_up(answers: &Answers, manifest: &Manifest) -> Vec<String> {
+    match &answers.home {
+        Some(h) if h.reach == Reach::Anywhere => {
+            let mut names = manifest.names(answers);
+            names.push(answers.name_of(PREVIEW));
+            names
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The host kept for the page that shows a change before it is made. The
+/// entry has no such name until what serves it runs.
+const PREVIEW: &str = "preview";
 
 /// The memory a machine sold with `gib` of it reports, once firmware and
 /// devices have taken their share.
@@ -662,6 +746,7 @@ pub(crate) mod tests {
                 search_domains: Vec::new(),
                 proxy: BTreeMap::new(),
                 egress: BTreeMap::new(),
+                names: BTreeMap::new(),
             },
             time: TimeSync {
                 synchronized: Some(true),
@@ -1005,5 +1090,50 @@ pub(crate) mod tests {
         let p = plan_a_home(&f, &a);
         assert!(!p.ready);
         assert!(p.concerns().contains("nobody has the say"));
+    }
+
+    #[test]
+    fn the_names_of_a_home_reached_from_anywhere_lead_to_it_before_anything_starts() {
+        let mut a = crate::fake::home_answers();
+        a.portal_domain = "home.example.com".into();
+        a.home.as_mut().unwrap().reach = Reach::Anywhere;
+        let names = names_to_look_up(&a, &Manifest::home());
+        assert_eq!(names.len(), 5, "{names:?}");
+        assert!(names.contains(&"preview.home.example.com".to_string()));
+        let mut f = linux();
+        // Nobody looked, and nobody knows them: the same.
+        assert!(!plan_a_home(&f, &a).ready);
+        for n in &names {
+            f.network.names.insert(n.clone(), Vec::new());
+        }
+        let p = plan_a_home(&f, &a);
+        assert!(!p.ready);
+        assert!(p.concerns().contains("relay.home.example.com"));
+        assert!(!p.concerns().contains("preview"), "{}", p.concerns());
+
+        let lead = |f: &mut Facts, name: &str, to: &str| {
+            let to = vec![to.to_string()];
+            f.network.names.insert(name.to_string(), to);
+        };
+        for n in names.iter().filter(|n| !n.starts_with("preview")) {
+            lead(&mut f, n, "203.0.113.7");
+        }
+        let p = plan_a_home(&f, &a);
+        assert!(p.ready, "{}", p.concerns());
+        assert!(p.concerns().contains("ports 80 and 443"));
+        // One that is not here, and one that would pass for a preview.
+        for wrong in ["setup.home.example.com", "preview.home.example.com"] {
+            let mut f = f.clone();
+            lead(&mut f, wrong, "198.51.100.1");
+            let p = plan_a_home(&f, &a);
+            assert!(!p.ready, "{wrong}");
+            assert!(p.concerns().contains(wrong), "{}", p.concerns());
+        }
+        // By one name for all, it leads here too, and shows nothing.
+        lead(&mut f, "preview.home.example.com", "203.0.113.7");
+        assert!(plan_a_home(&f, &a).ready);
+        // At home, none is looked up.
+        let here = crate::fake::home_answers();
+        assert_eq!(names_to_look_up(&here, &Manifest::home()), [""; 0]);
     }
 }

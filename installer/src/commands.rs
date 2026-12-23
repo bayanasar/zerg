@@ -34,7 +34,6 @@ const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 * 60 }
 
 /// Where the first administrator's link goes when no one watches.
 const LINK_FILE: &str = "first-admin-link.txt";
-
 /// What is told to the person goes to standard error; standard output is
 /// left to what another program may read.
 fn say(text: &str) {
@@ -218,6 +217,7 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
             .egress
             .insert(endpoint.to_string(), probe::reachable(endpoint));
     }
+    look_up_names(&mut facts, &answers, &manifest);
     let plan = plan::plan(&facts, &answers, &manifest)?;
     files::make_dir(dir)?;
     for (name, text) in [
@@ -254,6 +254,14 @@ pub fn setup(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
     }
 }
 
+/// Looks up the names that have to lead here before anything is started.
+fn look_up_names(facts: &mut Facts, answers: &Answers, manifest: &Manifest) {
+    for name in plan::names_to_look_up(answers, manifest) {
+        let to = probe::look_up(&name);
+        facts.network.names.insert(name, to);
+    }
+}
+
 // ---------------------------------------------------------------- apply
 
 pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
@@ -271,7 +279,8 @@ pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
         .into_iter()
         .collect();
     let manifest = release::manifest(answers.tier)?;
-    let facts = look(&answers, Some(&engine), &egress);
+    let mut facts = look(&answers, Some(&engine), &egress);
+    look_up_names(&mut facts, &answers, &manifest);
     let plan = plan::plan(&facts, &answers, &manifest)?;
     eprint!("{}", plan.concerns());
     if !plan.ready {

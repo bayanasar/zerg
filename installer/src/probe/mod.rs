@@ -26,6 +26,16 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a TCP connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The addresses a name leads to, as this machine looks it up.
+pub fn look_up(name: &str) -> Vec<String> {
+    use std::net::ToSocketAddrs;
+    let found = (name, 0).to_socket_addrs().into_iter().flatten();
+    let mut found: Vec<String> = found.map(|a| a.ip().to_string()).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Reads the machine. `egress` lists the `host:port` pairs to try.
 pub fn preflight(egress: &[String]) -> Facts {
     let mut unknown = BTreeMap::new();
@@ -129,6 +139,7 @@ pub fn preflight(egress: &[String]) -> Facts {
             search_domains: Vec::new(),
             proxy,
             egress,
+            names: BTreeMap::new(),
         },
         time: TimeSync {
             synchronized: None,
