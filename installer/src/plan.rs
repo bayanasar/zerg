@@ -259,6 +259,15 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
             "the login needs the organisation's name and its first administrator: `zerg setup` asks for them".into(),
         );
     }
+    if let Some(home) = &answers.home {
+        if home.owner.is_none() {
+            add(
+                Level::Blocker,
+                "answers",
+                "nobody has the say in this home yet: `zerg setup` asks who does".into(),
+            );
+        }
+    }
     for container in manifest.images_missing(answers) {
         add(
             Level::Blocker,
@@ -984,13 +993,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_home_runs_on_a_small_machine() {
+    fn a_home_runs_on_a_small_machine_and_needs_an_owner() {
         let mut f = linux();
         f.memory.total_bytes = 4 * GIB / 16 * 15;
         f.cpu.logical = 2;
-        let a = crate::fake::home_answers();
+        let mut a = crate::fake::home_answers();
         let p = plan_a_home(&f, &a);
         assert!(p.ready, "{:?}", p.findings);
         assert!(p.changes.directories.contains(&"/srv/pub".to_string()));
+        a.home.as_mut().unwrap().owner = None;
+        let p = plan_a_home(&f, &a);
+        assert!(!p.ready);
+        assert!(p.concerns().contains("nobody has the say"));
     }
 }

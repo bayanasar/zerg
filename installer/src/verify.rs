@@ -13,6 +13,7 @@ use crate::backup;
 use crate::blueprint::Blueprint;
 use crate::engine::Engine;
 use crate::files::others_may;
+use crate::home::Home;
 use crate::install::open_to_others;
 use crate::secrets::{client_id, client_secret, Secrets};
 
@@ -97,6 +98,9 @@ impl Verify<'_> {
         if self.blueprint.lair.is_some() {
             checks.push(self.login());
             checks.push(self.known(secrets));
+        }
+        if let Some(home) = &self.blueprint.home {
+            checks.push(self.household(home));
         }
         checks.extend(self.backups());
         checks
@@ -336,6 +340,24 @@ impl Verify<'_> {
             }
         }
         Ok(refused)
+    }
+
+    /// Whether someone has the say in the home, and nothing is in the way
+    /// of what they changed.
+    fn household(&self, home: &Home) -> Check {
+        let look = || {
+            if home.owners(self.engine)?.is_empty() {
+                return Err("it has no owner: `zerg apply` writes the first".into());
+            }
+            match home.trouble(self.engine)? {
+                Some(why) => Err(format!("a change is not done everywhere yet: {why}")),
+                None => Ok(()),
+            }
+        };
+        Check::new(
+            "the household has an owner, and is as it was changed",
+            look(),
+        )
     }
 
     pub fn backups(&self) -> Vec<Check> {

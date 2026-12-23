@@ -789,7 +789,7 @@ pub fn restore(args: RestoreArgs, passphrase: &Passphrase) -> Result<u8, String>
 mod tests {
     use super::*;
     use crate::engine::Seen;
-    use crate::fake::{answers, blueprint, page, Entry, Fake};
+    use crate::fake::{answers, blueprint, home_answers, page, Entry, Fake};
     use crate::files::Scratch;
     use crate::network::Subnet;
     use std::cell::RefCell;
@@ -810,8 +810,11 @@ mod tests {
 
     impl Machine {
         fn new(name: &str) -> Machine {
+            Machine::with(name, answers())
+        }
+
+        fn with(name: &str, mut a: Answers) -> Machine {
             let dir = Scratch::new(&format!("commands-{name}"));
-            let mut a = answers();
             a.data_dir = dir.join("data").to_string_lossy().into_owned();
             a.backup_dir = dir.join("backup").to_string_lossy().into_owned();
             files::make_private_dir(&dir.join("data")).unwrap();
@@ -1167,5 +1170,83 @@ mod tests {
         assert_eq!(p.known().as_deref(), Ok(PHRASE));
         fs::write(&file, "short\n").unwrap();
         assert!(p.chosen().unwrap_err().contains("12 characters"));
+    }
+
+    #[test]
+    fn a_home_comes_up_and_a_second_run_changes_nothing() {
+        let m = Machine::with("home", home_answers());
+        m.apply(Some(PHRASE)).unwrap();
+        assert!(m.said().contains("https://pub-home.local"));
+        let state = m.install().state().unwrap();
+        assert_eq!(state.home.unwrap().added, ["pub", "chat"]);
+        m.engine.log();
+        m.apply(None).unwrap();
+        let log = m.engine.log();
+        let changes = |l: &String| !l.starts_with("up ") && l != "task prepare";
+        assert!(!log.iter().any(changes), "{log:#?}");
+    }
+
+    #[test]
+    fn a_home_that_was_stopped_anywhere_is_finished_by_the_next_run() {
+        // Each step in turn fails once, as when it is cut off there.
+        let cut = [
+            "task prepare",
+            "up gateway",
+            "exec gateway kuri-link-gateway --dir /state/gateway pair back-end",
+            "exec dot sh -c",
+            "exec gateway kuri-link-gateway --dir /state/gateway pair service",
+            "up setup",
+            "exec setup kuri-pub-setup /zerg/setup.toml add_service {\"service\":\"pub\"}",
+            "exec setup kuri-pub-setup /zerg/setup.toml add_service {\"service\":\"chat\"}",
+            "exec setup kuri-pub-setup /zerg/setup.toml add_person",
+            "exec setup kuri-pub-setup /zerg/setup.toml set_display",
+            "exec restic sh /zerg/backup.sh",
+        ];
+        for (n, step) in cut.iter().enumerate() {
+            let m = Machine::with(&format!("home-cut-{n}"), home_answers());
+            m.engine
+                .world()
+                .broken
+                .insert(step.to_string(), "cut off".into());
+            assert!(m.apply(Some(PHRASE)).is_err(), "{step}");
+            m.engine.world().broken.clear();
+            let state = m.install().state().unwrap();
+            let phrase = (!state.opens(&m.answers.backup_dir)).then_some(PHRASE);
+            m.apply(phrase)
+                .unwrap_or_else(|e| panic!("after {step}: {e}"));
+            let mut w = m.engine.world();
+            assert_eq!(w.home.persons.len(), 1, "after {step}");
+            assert_eq!(w.home.person("ana")["display"], "Ana", "after {step}");
+            assert_eq!(w.home.services.len(), 2, "after {step}");
+        }
+    }
+
+    #[test]
+    fn a_homes_folder_is_there_before_a_container_is_made_with_it() {
+        let m = Machine::with("home-folder", home_answers());
+        m.apply(Some(PHRASE)).unwrap();
+        let log = m.engine.log();
+        let first = |what: &str| log.iter().position(|l| l.starts_with(what)).unwrap();
+        assert!(first("task prepare") < first("up "), "{log:#?}");
+        // Its disk is not connected: nothing is started, and it says so.
+        let mut w = m.engine.world();
+        let gone = "/srv/pub is not there, and it was before: connect the disk it is on";
+        w.broken.insert("task prepare".into(), gone.into());
+        drop(w);
+        let e = m.apply(None).unwrap_err();
+        assert!(e.contains(gone), "{e}");
+        assert!(!m.engine.log().iter().any(|l| l.starts_with("up ")));
+    }
+
+    #[test]
+    fn a_home_with_public_certificates_has_nothing_to_trust() {
+        let mut a = home_answers();
+        a.portal_domain = "home.example.com".into();
+        a.home.as_mut().unwrap().reach = answers::Reach::Anywhere;
+        let m = Machine::with("home-anywhere", a);
+        m.apply(Some(PHRASE)).unwrap();
+        // The certificate of the tests' own web is not asked for.
+        assert!(!m.engine.log().iter().any(|l| l.contains("root_ca")));
+        assert!(m.said().contains("https://pub.home.example.com"));
     }
 }

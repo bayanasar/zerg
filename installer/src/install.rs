@@ -19,6 +19,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::answers::Answers;
 use crate::blueprint::Blueprint;
 use crate::files::{self, make_private_dir, Mode};
+use crate::home::Remembered;
 use crate::network::Subnet;
 
 pub const ANSWERS: &str = "answers.yaml";
@@ -43,6 +44,9 @@ pub struct State {
     /// The backup directory whose backups the recovery passphrase opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<String>,
+    /// Of a home alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Remembered>,
 }
 
 impl Default for State {
@@ -54,6 +58,7 @@ impl Default for State {
             data_dir: None,
             first_admin: None,
             recovery: None,
+            home: None,
         }
     }
 }

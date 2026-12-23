@@ -22,6 +22,7 @@ mod facts;
 #[cfg(test)]
 mod fake;
 mod files;
+mod home;
 mod install;
 mod lair;
 mod manifest;

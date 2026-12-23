@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::answers::{Answers, FirstAdmin, Owner, Tier};
 use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
+use crate::home::Home;
 use crate::manifest::Manifest;
 use crate::network::{Block, Subnet};
 use crate::process::Output;
@@ -122,6 +123,83 @@ pub fn home_answers() -> Answers {
     a
 }
 
+pub fn home() -> Blueprint {
+    blueprint(&home_answers())
+}
+
+/// What the gateway and setup of a home have.
+#[derive(Default)]
+pub struct HomeWorld {
+    /// The files its programs have, by container: a ticket until it was
+    /// taken, and what is kept then.
+    pub files: BTreeSet<(String, String)>,
+    /// Whether the gateway answers no one's ticket.
+    pub deaf: bool,
+    pub services: BTreeSet<String>,
+    /// As setup says them.
+    pub persons: Vec<Value>,
+    pub trouble: Option<String>,
+    made: u32,
+}
+
+impl HomeWorld {
+    fn made(&mut self) -> u32 {
+        self.made += 1;
+        self.made
+    }
+
+    pub fn person(&mut self, name: &str) -> &mut Value {
+        let mut all = self.persons.iter_mut();
+        all.find(|p| p["person"] == name).expect("a person")
+    }
+
+    /// What `kuri-pub-setup` answers.
+    fn setup(&mut self, method: &str, args: &Value) -> Output {
+        let text = |k: &str| args[k].as_str().unwrap().to_string();
+        match method {
+            "household" => {
+                let services: Vec<Value> = ["pub", "chat", "library"]
+                    .iter()
+                    .map(
+                        |s| json!({"service": s, "added": self.services.contains(*s), "given": []}),
+                    )
+                    .collect();
+                let all = json!({
+                    "number": 1, "done": true, "persons": self.persons,
+                    "services": services, "pages": {}, "waiting": [], "trouble": self.trouble,
+                });
+                return output(0, &all.to_string(), "");
+            }
+            "add_service" => {
+                self.services.insert(text("service"));
+            }
+            "add_person" => self.persons.push(json!({
+                "person": text("person"), "minor": args["minor"], "owner": args["owner"],
+                "devices": [], "tickets": [],
+            })),
+            "set_display" => self.person(&text("name"))["display"] = args["display"].clone(),
+            "withdraw" => {
+                for p in &mut self.persons {
+                    let tickets = p["tickets"].as_array_mut().unwrap();
+                    tickets.retain(|t| t["ticket"] != args["ticket"]);
+                }
+            }
+            "pair" => {
+                let name = format!("ticket-{}", self.made());
+                let role = args["role"].clone();
+                let p = self.person(&text("person"));
+                let tickets = p["tickets"].as_array_mut().unwrap();
+                tickets.push(json!({"ticket": name, "role": role, "expires": 1}));
+                let link = format!("https://setup-home.local/#{name}-secret");
+                let answer = json!({"number": 1, "done": true, "ticket": "a secret", "link": link, "name": name, "expires": 1});
+                return output(0, &answer.to_string(), "");
+            }
+            other => return output(1, "", &format!("kuri-pub-setup: no_method: {other}")),
+        }
+        output(0, "{\"number\":2,\"done\":true}\n", "")
+    }
+}
+
 #[derive(Default)]
 pub struct World {
     /// Everything it was asked to do, in order; not what it was only asked.
@@ -150,6 +228,7 @@ pub struct World {
     pub others_files: bool,
     /// Pages the entry answers with instead of those that work.
     pub pages: BTreeMap<String, Page>,
+    pub home: HomeWorld,
 }
 
 /// What the login has in its database.
@@ -177,6 +256,7 @@ pub struct Client {
 pub struct Fake {
     services: BTreeSet<String>,
     jobs: BTreeSet<String>,
+    home: Option<Home>,
     world: RefCell<World>,
 }
 
@@ -193,6 +273,7 @@ impl Fake {
         Fake {
             services: b.services.clone(),
             jobs: b.jobs.clone(),
+            home: b.home.clone(),
             world: RefCell::default(),
         }
     }
@@ -365,6 +446,9 @@ impl Engine for Fake {
         if let Err(broken) = self.act(line) {
             return Ok(broken);
         }
+        if container == PREPARE {
+            return Ok(output(0, "", ""));
+        }
         let rotate: Vec<&str> = args.iter().copied().filter(|a| *a != "--rotate").collect();
         Ok(self.world().login.apply(&rotate, input))
     }
@@ -374,6 +458,13 @@ impl Engine for Fake {
         let mut w = self.world();
         match command {
             ["cat", _] => return Ok(output(0, CA, "")),
+            ["test", "-s", path] => {
+                let file = (container.to_string(), path.to_string());
+                return Ok(output(i32::from(!w.home.files.contains(&file)), "", ""));
+            }
+            ["kuri-pub-setup", _, "household"] => {
+                return Ok(w.home.setup("household", &Value::Null))
+            }
             ["test", "-e", path] => {
                 let there = match *path {
                     "/state/last" => w.backup,
@@ -404,6 +495,25 @@ impl Engine for Fake {
         }
         w = self.world();
         Ok(match command {
+            ["kuri-link-gateway", "--dir", _, "pair", ..] => {
+                let ticket = format!("kurilink-secret-{}\n", w.home.made());
+                output(0, &ticket, "the ticket above pairs one\n")
+            }
+            ["sh", "-c", _, "leave", path] => {
+                assert!(input.starts_with(b"kurilink-secret-"));
+                let of = |p: &str| (container.to_string(), p.to_string());
+                w.home.files.insert(of(path));
+                let home = self.home.as_ref().expect("a home");
+                let paired = home.paired.iter().find(|p| p.ticket == *path).unwrap();
+                if !w.home.deaf {
+                    w.home.files.remove(&of(path));
+                    w.home.files.insert(of(&paired.kept));
+                }
+                output(0, "", "")
+            }
+            ["kuri-pub-setup", _, method, args] => {
+                w.home.setup(method, &serde_json::from_str(args).unwrap())
+            }
             ["lair", "setup-link", member] => output(
                 0,
                 &format!("https://login/login/setup#token={member}\n"),

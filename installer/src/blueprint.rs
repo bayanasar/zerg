@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::answers::Answers;
+use crate::home::Home;
 use crate::lair::Lair;
 use crate::manifest::{Bundled, Kind, Login, Manifest, Role, Secret};
 use crate::network::Subnet;
@@ -39,6 +40,9 @@ pub struct Blueprint {
     /// How its login is set up, in a tier that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lair: Option<Lair>,
+    /// How a household is let in, in a tier for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Home>,
     /// The container that takes the backups.
     pub backup: String,
     pub entry: Entry,
@@ -112,6 +116,7 @@ impl Blueprint {
             first: setups(false),
             then: setups(true),
             lair,
+            home: Home::new(m, a),
             backup: backup.name.clone(),
             entry: Entry {
                 container: entry.name.clone(),

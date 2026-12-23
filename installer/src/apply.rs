@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
 use crate::facts::scrub;
+use crate::home::{Home, Remembered};
 use crate::install::{self, Install, State};
 use crate::lair::Lair;
 use crate::manifest::Bundled;
@@ -65,6 +66,9 @@ impl Apply<'_> {
         if let Some(lair) = &b.lair {
             (link, without_hook) = self.sign_in(lair, renew)?;
         }
+        if let Some(home) = &b.home {
+            self.move_in(home)?;
+        }
 
         (self.say)("Starting every service; the first time takes a few minutes");
         self.start(&[])?;
@@ -99,6 +103,38 @@ impl Apply<'_> {
         let without_hook = registered?;
         self.write()?;
         Ok((link, without_hook))
+    }
+
+    /// Has the home's gateway let every program in, and the household have
+    /// an owner. None of them is up before it was let in.
+    fn move_in(&mut self, home: &Home) -> Result<(), String> {
+        let b = self.blueprint;
+        let mut remembered = self.state.home.clone().unwrap_or_default();
+        (self.say)("Starting the home's gateway");
+        // The engine makes no container whose folder is not there.
+        let made = self.engine.task(PREPARE, &[], b"")?;
+        if !made.ok() {
+            let said = self.secrets.hide(&scrub_lines(&made.stderr));
+            return Err(format!("the folder for your files is not ready: {said}"));
+        }
+        let first = home.first();
+        self.up(&first)?;
+        home.let_in(self.engine, b.network, remembered.network, self.say)?;
+        remembered.network = Some(b.network);
+        self.remember(&remembered)?;
+        self.wait(&first)?;
+        (self.say)("Setting up the household");
+        self.start(&[&home.setup])?;
+        let engine = self.engine;
+        let mut keep = |r: &Remembered| self.remember(r);
+        home.add_services(engine, &mut remembered, &mut keep)?;
+        let owner = b.answers.home.as_ref().and_then(|h| h.owner.as_ref());
+        home.first_owner(engine, owner)
+    }
+
+    fn remember(&mut self, home: &Remembered) -> Result<(), String> {
+        self.state.home = Some(home.clone());
+        self.install.keep_state(&self.state)
     }
 
     /// Gets the images that are not on this machine yet. Those of a bundle
@@ -226,6 +262,12 @@ impl Apply<'_> {
     /// Starts the containers named, or all, and waits until each is up, or
     /// has done what it is for.
     fn start(&self, containers: &[&str]) -> Result<(), String> {
+        self.up(containers)?;
+        self.wait(containers)
+    }
+
+    /// The same, without waiting.
+    fn up(&self, containers: &[&str]) -> Result<(), String> {
         let out = self.engine.up(containers)?;
         if !out.ok() {
             // Compose says which container, and not why: that is in what the
@@ -245,7 +287,7 @@ impl Apply<'_> {
                 hint(&said),
             ));
         }
-        self.wait(containers)
+        Ok(())
     }
 
     fn wait(&self, only: &[&str]) -> Result<(), String> {
