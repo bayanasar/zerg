@@ -26,6 +26,8 @@ account:
 What each runs, at which exact version, is in `stack/base.yaml`; its licence,
 and what passing it on asks of us, in `THIRD-PARTY.md`.
 
+There is a second edition, for a household: ["A home"](#a-home).
+
 `gateway/` holds Zerg's own model gateway, which can be run by itself
 (`gateway/README.md`) and is to take Higress's place. The base tier does not
 run it yet.
@@ -153,6 +155,67 @@ minutes; in Grafana and the wiki they stop being one when they next sign in
 there. Grafana asks for that after a day at most, the wiki once it was not
 used for two hours: to have it at once, take the role Admin from them in the
 wiki's settings too.
+
+## A home
+
+The other edition is for the people you live with. It runs pub: one page for
+every day, with your household's files and chat, and one where whoever has
+the say decides who gets in and what each may use. Nobody has a password:
+each phone and computer is let in once, by a link or a code to scan.
+
+**What you need.** A Linux machine at home that stays on, with 2 processors,
+4 GiB of memory and 10 GiB free beside your files;
+[Docker Engine](https://docs.docker.com/engine/install/) as above; and
+`zerg`. Built from source, it also asks for the image of pub's programs,
+which you build once (`images/pub/README.md`).
+
+```
+sudo zerg install home
+```
+
+It asks for your name, a folder for your files, whether you want to use it
+at home or from anywhere, and a folder for the copies it makes every day. It
+shows what it will do, and does it if you agree. Then it shows two codes to
+scan:
+
+1. The first has a phone or computer trust your home. Do this once on each,
+   on the home's own WiFi.
+2. The second opens the setup page on the device you want to look after your
+   home with. It works once, for ten minutes. `sudo zerg link` gives another
+   at any time, and is the way back in when every device was lost.
+
+If it stops halfway, run the same command again: it goes on from there. When
+all is done it changes nothing.
+
+**At home or from anywhere.** At home, the pages are at
+`https://pub-home.local` and `https://setup-home.local`. Nothing has to be
+set up for those names: this machine answers for them itself, and phones and
+computers ask it. Two homes on one network need two names: change
+`portal_domain` in `answers.yaml`, as to `lake.local`, and run `zerg apply`.
+
+From anywhere takes a name of your own on the internet, as `home.example.com`,
+which leads to your home with all names under it, and a router that sends
+ports 80 and 443 on to this machine. The certificates are then those that
+every browser trusts, from Let's Encrypt, and the first of the two codes is
+not needed. `zerg` looks whether the names lead somewhere before it starts
+anything. Keep the name `preview.<your name>` free for the page that will show
+a change before it is made: nothing answers there yet.
+
+**What is where.** Everything the home keeps for itself is in `/srv/zerg`, for
+root alone, and its settings and keys are in `/etc/zerg`. Your files are in
+the folder you chose. One program sees it, runs as whoever the folder
+belongs to, and sees nothing else of the machine.
+
+**The copies** hold who is in the household, their devices, chat, every
+setting and key. They do not hold the files in your folder: back those up
+yourself. ["Backups"](#backups) and ["Restoring"](#restoring) work as they do
+for a company. Put a copy of your folder in its place first; a restored home
+does not start without it, unless you make an empty one. Every device gets in
+as before, if the home has the same name.
+
+**Not yet.** Pub's app for phones and the library, the drive and the
+assistant cannot be added yet, nor can your files be on another machine than
+this one.
 
 ## Changing something
 
@@ -358,6 +421,9 @@ database's password in `PGPASSWORD`, and one directory of its own,
 - One machine. The services stop while it restarts, and while other versions
   start.
 - Only one address leads to the entry, and it speaks IPv4 inside.
+- A home that is only used at home has a certificate authority of its own,
+  as a company has. Some phones say at every start that the network may be
+  watched, because someone added one.
 - The gateway, office editing and search run, and no service of the base tier
   uses them yet. The model provider's key is entered in the gateway's
   console.
