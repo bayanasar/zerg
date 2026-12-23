@@ -1,0 +1,9 @@
+# What is built here is zerg-names, and it has to find its workspace. Cargo
+# reads the manifests of the other crates too, whichever they are, and looks
+# whether their programs are there.
+*
+!Cargo.lock
+!rust-toolchain.toml
+!**/Cargo.toml
+!**/src
+target
