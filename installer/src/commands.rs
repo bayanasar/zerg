@@ -811,23 +811,18 @@ fn sign_in(server: &FileServer, dir: &Path) -> Result<Reached, String> {
 fn ask_about_the_files(dir: &Path, home: &mut answers::Home) -> Result<Reached, String> {
     let (mut input, mut output) = (io::stdin().lock(), io::stderr());
     let asking = |e: io::Error| format!("setup: {e}");
-    let mut server = match FileServer::read(dir)? {
-        Some(server) => server,
-        None => {
-            let login = file_server::ask_login(&mut input, &mut output).map_err(asking)?;
-            let host_key = login.offered_key()?;
-            let shown = ssh::fingerprint(&host_key)?;
-            let kind = host_key.split(' ').next().unwrap_or_default();
-            if !file_server::confirm_key(&mut input, &mut output, &login, kind, &shown)
-                .map_err(asking)?
-            {
-                return Err("nothing was sent to it, and no password was asked for".into());
-            }
-            let server = FileServer::of(login, host_key);
-            server.keep(dir)?;
-            server
-        }
+    let was = FileServer::read(dir)?;
+    let agreed_before = was.as_ref().is_some_and(|s| s.agreed.is_some());
+    let Some(mut server) =
+        file_server::ask_where(&mut input, &mut output, was, ssh::Login::offered_key)?
+    else {
+        return Err("nothing was sent to it, and no password was asked for".into());
     };
+    // So that its key is looked at once, however often the password is wrong.
+    // A home that has a file server keeps to it until the new one is agreed.
+    if !agreed_before {
+        server.keep(dir)?;
+    }
     let reached = sign_in(&server, dir)?;
     let agreed = file_server::agree(
         &mut input,

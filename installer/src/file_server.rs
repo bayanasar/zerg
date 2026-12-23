@@ -601,7 +601,7 @@ pub fn let_in(
             let last = there.run(&["said", dir, systemd], b"", ASK_LIMIT)?;
             return Err(format!(
                 "the program on the file server did not reach the gateway here. The last it said:\n{}\nWhat to do: see that nothing between the two machines keeps them apart, as a firewall here that is closed to UDP, and run this again",
-                scrub(last.stdout.trim())
+                scrub_lines(&last.stdout)
             ));
         }
         std::thread::sleep(LOOK);
@@ -729,7 +729,7 @@ pub fn at_boot(machine: &Machine, a: &Agreed) -> Option<String> {
 
 /// Shows the key the machine offers, and has a person say that it is the
 /// file server's. Nothing but `yes` will do.
-pub fn confirm_key(
+fn confirm_key(
     input: &mut impl BufRead,
     output: &mut impl Write,
     login: &Login,
@@ -759,20 +759,53 @@ pub fn confirm_key(
     })
 }
 
-/// Asks where the file server is.
-pub fn ask_login(input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<Login> {
+/// Asks where the file server is, and has a person look at its key if it is not
+/// the one of the server there `was`: that one may only have moved. `None` if
+/// the key is not the file server's. `offered` is the key a machine shows.
+pub fn ask_where(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    was: Option<FileServer>,
+    offered: impl Fn(&Login) -> Result<String, String>,
+) -> Result<Option<FileServer>, String> {
+    let e = |e: std::io::Error| format!("setup: {e}");
+    let login = ask_login(input, output, was.as_ref().map(|s| &s.login)).map_err(e)?;
+    let there = |l: &Login| (l.address.clone(), l.port);
+    if let Some(was) = was.as_ref().filter(|s| there(&s.login) == there(&login)) {
+        return Ok(Some(FileServer {
+            login,
+            ..was.clone()
+        }));
+    }
+    let host_key = offered(&login)?;
+    if let Some(was) = was.filter(|s| s.host_key == host_key) {
+        return Ok(Some(FileServer { login, ..was }));
+    }
+    let shown = ssh::fingerprint(&host_key)?;
+    let kind = host_key.split(' ').next().unwrap_or_default();
+    let yes = confirm_key(input, output, &login, kind, &shown).map_err(e)?;
+    Ok(yes.then(|| FileServer::of(login, host_key)))
+}
+
+/// Asks where the file server is, and offers where it `was`.
+fn ask_login(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    was: Option<&Login>,
+) -> std::io::Result<Login> {
+    let at = was.map_or(String::new(), Login::at);
     let (address, port) = ask_until(
         input,
         output,
         "\nAddress of the file server on your network",
-        "",
+        &at,
         ssh::address,
     )?;
     let account = ask_until(
         input,
         output,
         "Account to sign in with there, one that may act as root if there is one",
-        "",
+        was.map_or("", |l| &l.account),
         ssh::account,
     )?;
     Ok(Login {

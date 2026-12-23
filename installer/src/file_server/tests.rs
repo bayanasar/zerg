@@ -543,6 +543,53 @@ fn root_never_works_on_the_files_as_root() {
 }
 
 #[test]
+fn where_it_is_can_be_said_anew_and_its_key_is_looked_at_once() {
+    let one = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMCI+hgDriKjlVxdR3UsbSAGoQZVaLBd5/KqFKI1tyUv";
+    let other = one.replace("tyUv", "tyUw");
+    let asked = Cell::new(0);
+    let ask = |typed: &str, was: Option<FileServer>, key: &str| {
+        asked.set(0);
+        let mut out = Vec::new();
+        let offered = |_: &Login| {
+            asked.set(asked.get() + 1);
+            Ok(key.to_string())
+        };
+        let server = ask_where(&mut typed.as_bytes(), &mut out, was, offered).unwrap();
+        (server, String::from_utf8(out).unwrap())
+    };
+    let (first, said) = ask("nas.local:2222\nana\nyes\n", None, one);
+    let mut first = first.unwrap();
+    assert!(said.contains("Is it the same"), "{said}");
+    first.agreed = Some(Agreed {
+        folder: "/volume1/pub".into(),
+        user: Some("ana".into()),
+        program: "/var/lib/zerg-files".into(),
+        share: None,
+    });
+
+    // Nothing new: no key is asked for.
+    let (same, said) = ask("\n\n", Some(first.clone()), one);
+    assert_eq!((same.as_ref(), asked.get()), (Some(&first), 0));
+    assert!(said.contains("[nas.local:2222]") && said.contains("[ana]"));
+    // Another account of the same machine.
+    let (same, _) = ask("\nroot\n", Some(first.clone()), one);
+    let same = same.unwrap();
+    assert_eq!((same.login.account.as_str(), asked.get()), ("root", 0));
+    // It moved, and shows the key it had.
+    let (moved, said) = ask("192.168.1.9\n\n", Some(first.clone()), one);
+    let moved = moved.unwrap();
+    assert_eq!((moved.login.at().as_str(), asked.get()), ("192.168.1.9", 1));
+    assert_eq!(moved.agreed, first.agreed);
+    assert!(!said.contains("Is it the same"), "{said}");
+    // Another machine: a person looks, and nothing agreed goes over to it.
+    let (new, _) = ask("192.168.1.9\n\nyes\n", Some(first.clone()), &other);
+    let new = new.unwrap();
+    assert_eq!((new.host_key.as_str(), new.agreed), (other.as_str(), None));
+    let (new, _) = ask("192.168.1.9\n\nno\n", Some(first), &other);
+    assert_eq!(new, None);
+}
+
+#[test]
 fn a_share_without_any_of_the_files_is_not_taken() {
     let said = "near /volume1\nthere yes\nowner ana\nmount /volume1\ntype ext4\nfree 9000000\n";
     let there = Says(vec![("folder", output(0, said, ""))]);

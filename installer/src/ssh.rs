@@ -77,6 +77,14 @@ impl Login {
             .map_err(|why| format!("the account {:?} must be {why}", self.account))
     }
 
+    /// Its address as it is typed: what [`address`] reads.
+    pub fn at(&self) -> String {
+        match self.port {
+            22 => self.address.clone(),
+            port => format!("{}:{port}", self.address),
+        }
+    }
+
     /// The key the machine shows: what is seen on the network, and so no
     /// more than something to ask a person about.
     pub fn offered_key(&self) -> Result<String, String> {

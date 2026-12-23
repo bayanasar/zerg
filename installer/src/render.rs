@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -386,8 +386,8 @@ fn config_hash(parts: &BTreeMap<String, String>) -> String {
 /// The bind address as Compose's port syntax takes it: an IPv6 address in
 /// brackets, so its colons are not read as separators.
 fn bind_address(bind: &str) -> String {
-    match bind.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+    match bind.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
         _ => bind.to_string(),
     }
 }
@@ -634,7 +634,14 @@ impl Renderer<'_> {
             })
             .chain(outside.iter().map(|(_, at)| {
                 let port = at.port();
-                format!("{}:{port}:{port}/udp", bind_address(&a.entry.bind))
+                // An entry that is kept to one address says that this machine
+                // is not to be open on all. The file server's way in may be
+                // by another of them.
+                let on = match a.entry.bind.parse::<IpAddr>() {
+                    Ok(bind) if !bind.is_unspecified() => bind_address(&at.ip().to_string()),
+                    _ => bind_address(&a.entry.bind),
+                };
+                format!("{on}:{port}:{port}/udp")
             }))
             .collect();
         let mut command: Option<Vec<String>> = fill(&c.command)?;
@@ -1757,6 +1764,12 @@ mod tests {
             // Nobody makes a folder here for what is there.
             assert!(!words(&all[PREPARE]).contains("/srv/pub"));
         }
+        // An entry that is on one address keeps this port to one as well: to
+        // the one that the file server knows.
+        let mut a = far(false);
+        a.entry.bind = "192.168.7.1".into();
+        let ports = words(&services(&Manifest::home(), &a)["gateway"]["ports"]);
+        assert_eq!(ports, "- 192.168.1.10:4455:4455/udp\n");
         let m = Manifest::home();
         let books = render(&m, &far(true), Subnet::DEFAULT).unwrap();
         let toml = &books.files["config/library/library.toml"];
