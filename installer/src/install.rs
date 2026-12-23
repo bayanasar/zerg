@@ -101,7 +101,15 @@ pub struct Install {
     dir: PathBuf,
     /// Held as long as this is: one run at a time changes an install, and
     /// none does while a backup reads it, which takes the same lock.
-    _lock: fs::File,
+    lock: fs::File,
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that is being started at
+        // that moment has it as well, until it runs.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Install {
@@ -131,7 +139,7 @@ impl Install {
             }
             Err(fs::TryLockError::Error(e)) => return Err(at(e)),
         }
-        Ok(Install { dir, _lock: lock })
+        Ok(Install { dir, lock })
     }
 
     pub fn dir(&self) -> &Path {
@@ -278,6 +286,17 @@ mod tests {
 
     fn open(dir: &Path) -> Install {
         Install::open(dir, || panic!("no other run")).unwrap()
+    }
+
+    #[test]
+    fn an_install_is_let_go_whoever_else_has_its_lock_file() {
+        let d = dir("let-go");
+        let install = Install::open(&d, || panic!("no other run")).unwrap();
+        // As a program has it that is just being started.
+        let started = install.lock.try_clone().unwrap();
+        drop(install);
+        Install::open(&d, || panic!("it was let go")).unwrap();
+        drop(started);
     }
 
     #[test]
