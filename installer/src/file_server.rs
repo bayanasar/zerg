@@ -43,6 +43,8 @@ const THERE: [&str; 2] = [
     include_str!("folder.sh"),
     include_str!("file_server/there.sh"),
 ];
+/// The unit that has systemd start it, as it is kept beside the program.
+const UNIT: &str = "zerg-files.service";
 /// What keeps the program running there.
 const RUN: &str = include_str!("file_server/run.sh");
 /// The folder of the program, wherever it is.
@@ -115,11 +117,23 @@ impl FileServer {
         files::write(&dir.join(FILE), &self.to_yaml(), files::Mode::Private).map(|_| ())
     }
 
-    /// What tells everything it is brought to from anything else.
+    /// What tells everything it is brought to from anything else: a zerg that
+    /// would do or write anything else there has to sign in again.
     pub fn as_of(&self, image: &str) -> String {
-        let all = format!("{image}\n{}\n{RUN}", self.to_yaml());
-        let digest = Sha256::digest(all.as_bytes());
+        let digest = Sha256::digest(self.all_of_it(image).as_bytes());
         digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn all_of_it(&self, image: &str) -> String {
+        let written = self.agreed.as_ref().map(|a| settings(a) + &unit(a));
+        [
+            image,
+            &self.to_yaml(),
+            &written.unwrap_or_default(),
+            RUN,
+            &THERE.concat(),
+        ]
+        .join("\n")
     }
 
     pub fn from_yaml(text: &str) -> Result<FileServer, String> {
@@ -501,7 +515,11 @@ pub fn put_up(
         ask(there, &["make", dir], b"", ASK_LIMIT)?;
         ask(there, &["put", dir, &release.held], &release.tar, PUT_LIMIT)?;
     }
-    for (name, text) in [("files.toml", settings(a)), ("run", RUN.to_string())] {
+    let mut texts = vec![("files.toml", settings(a)), ("run", RUN.to_string())];
+    if machine.boot == Boot::Systemd {
+        texts.push((UNIT, unit(a)));
+    }
+    for (name, text) in texts {
         ask(there, &["write", dir, name], text.as_bytes(), ASK_LIMIT)?;
     }
     let user = match &a.user {
@@ -523,7 +541,7 @@ pub fn put_up(
         ask(there, &["stop", dir, systemd], b"", ASK_LIMIT)?;
         ask(there, &["prepare", dir], b"", PUT_LIMIT)?;
         match machine.boot {
-            Boot::Systemd => ask(there, &["unit", dir], unit(a).as_bytes(), ASK_LIMIT)?,
+            Boot::Systemd => ask(there, &["unit", dir], b"", ASK_LIMIT)?,
             _ => ask(there, &["start", dir, systemd], b"", ASK_LIMIT)?,
         };
         if !up(there)? {
@@ -645,6 +663,9 @@ fn settings(a: &Agreed) -> String {
     )
 }
 
+/// It runs as root, since it gives the files to an account that is not, but
+/// can write nowhere but in its own folder and the household's. One of them
+/// may be on a disk that comes later, which `-` allows for.
 fn unit(a: &Agreed) -> String {
     format!(
         "# zerg writes this anew when it is run again.\n\
@@ -656,10 +677,16 @@ fn unit(a: &Agreed) -> String {
          [Service]\n\
          ExecStart=/bin/sh {program}/run\n\
          Restart=always\n\
-         RestartSec=10\n\n\
+         RestartSec=10\n\
+         NoNewPrivileges=yes\n\
+         PrivateTmp=yes\n\
+         ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         ReadWritePaths=-{program} -{folder}\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
-        program = a.program
+        program = a.program,
+        folder = a.folder
     )
 }
 

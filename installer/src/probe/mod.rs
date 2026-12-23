@@ -273,6 +273,13 @@ pub fn reachable(target: &str) -> bool {
         .any(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).is_ok())
 }
 
+/// Whether this machine has that address now.
+pub fn is_here(address: IpAddr) -> bool {
+    // Only what is not here is refused so: whatever else goes wrong is no sign.
+    !matches!(UdpSocket::bind((address, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// The address this machine has towards `host`: that of the interface its
 /// packets would leave by. None is sent.
 pub fn address_towards(host: &str) -> Option<IpAddr> {

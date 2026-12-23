@@ -29,7 +29,10 @@ only_ours() {
 			$1 ~ /^d....-..-.[.]?$/ { exit 0 }
 			above == "yes" && $1 ~ /^d........[tT][.]?$/ { exit 0 }
 			{ exit 1 }
-		' || no "others may write in $at, so what is in it cannot be run"
+		' || case $(ls -ld "$at") in
+			??????????+*) no "$at has an access list, so it cannot be told who may write in it, and what is in it cannot be run" ;;
+			*) no "others may write in $at, so what is in it cannot be run" ;;
+			esac
 		[ "$at" != / ] || return 0
 		at=${at%/*}
 		at=${at:-/}
@@ -230,7 +233,16 @@ ticket) # DIR NAME: a ticket for one of them, on standard input.
 	[ -s "$1/.ticket" ] || no "no ticket came"
 	chown -h "$(ls -ldn "$at" | awk '{ print $3 ":" $4 }')" "$1/.ticket"
 	[ ! -d "$at/gateway.ticket" ] || no "$at/gateway.ticket is a folder"
-	mv -f "$1/.ticket" "$at/gateway.ticket"
+	# With -T it is never put in a folder that is there by now. Not every
+	# system's knows it.
+	: > "$1/.try"
+	if mv -fT "$1/.try" "$1/.tried" 2> /dev/null; then
+		rm -f "$1/.tried"
+		mv -fT "$1/.ticket" "$at/gateway.ticket"
+	else
+		rm -f "$1/.try"
+		mv -f "$1/.ticket" "$at/gateway.ticket"
+	fi
 	;;
 
 said) # DIR SYSTEMD: the last the program said.
@@ -242,13 +254,13 @@ said) # DIR SYSTEMD: the last the program said.
 	fi
 	;;
 
-unit) # DIR: its start by systemd, whose unit is on standard input.
+unit) # DIR: its start by systemd, whose unit is beside the program.
 	ours "$1"
 	unit=/etc/systemd/system/zerg-files.service
 	if [ -e "$unit" ] && ! grep -q '^# zerg' "$unit"; then
 		no "$unit is there, and is not zerg's"
 	fi
-	cat > "$unit.part"
+	cp "$1/zerg-files.service" "$unit.part"
 	mv "$unit.part" "$unit"
 	systemctl daemon-reload
 	systemctl enable zerg-files.service >&2

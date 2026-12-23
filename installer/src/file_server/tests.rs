@@ -279,6 +279,127 @@ fn a_ticket_goes_nowhere_but_to_its_program() {
     assert!(empty.unwrap_err().contains("no ticket came"));
 }
 
+/// This machine with one command that is another system's.
+struct With<'a>(&'a Path, &'static str, &'static str);
+
+impl There for With<'_> {
+    fn run(&self, args: &[&str], input: &[u8], limit: Duration) -> Result<Output, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.0.join("other-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let command = bin.join(self.1);
+        fs::write(&command, format!("#!/bin/sh\n{}\n", self.2)).unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut c = Command::new("sh");
+        c.args(["-c", &THERE.concat(), "zerg"]).args(args);
+        c.env("PATH", path);
+        process::run(c, input, limit, Group::Shared).map_err(|f| format!("{f:?}"))
+    }
+}
+
+#[test]
+fn a_ticket_arrives_where_mv_knows_less() {
+    let s = Server::new("ticket-mv");
+    s.put_up("one").unwrap();
+    s.run("stop");
+    let old = r#"case $1 in *T*) echo "invalid option" >&2; exit 1 ;; esac; exec /bin/mv "$@""#;
+    let ticket = s.state("own/gateway.ticket");
+    for there in [&Here as &dyn There, &With(&s.dir, "mv", old)] {
+        for text in ["one", "another"] {
+            let args = ["ticket", &s.agreed.program, "own"];
+            ask(there, &args, text.as_bytes(), ASK_LIMIT).unwrap();
+            assert_eq!(fs::read_to_string(&ticket).unwrap(), text);
+        }
+        fs::remove_file(&ticket).unwrap();
+        let left = |f: &str| s.at("zerg-files").join(f).exists();
+        assert!(!left(".try") && !left(".tried") && !left(".ticket"));
+    }
+}
+
+#[test]
+fn a_folder_with_an_access_list_is_said_to_have_one() {
+    let s = Server::new("access-list");
+    let listed = r#"/bin/ls "$@" | sed 's/^\(d.........\)[.]* /\1+ /'"#;
+    let e = s.put_up_on(&With(&s.dir, "ls", listed), "one").unwrap_err();
+    assert!(e.contains("has an access list"), "{e}");
+}
+
+/// This machine, with a stand-in for its systemd.
+struct Systemd<'a>(&'a Server);
+
+impl There for Systemd<'_> {
+    fn run(&self, args: &[&str], input: &[u8], limit: Duration) -> Result<Output, String> {
+        let (due, installed) = (self.0.at("zerg-files/due"), self.0.at("installed"));
+        match args[0] {
+            "unit" => {
+                let units = fs::read_to_string(&installed).unwrap_or_default();
+                let unit = fs::read_to_string(self.0.at("zerg-files").join(UNIT)).unwrap();
+                fs::write(installed, units + &unit).unwrap();
+                fs::remove_file(due).unwrap();
+                Ok(output(0, "", ""))
+            }
+            "up" if !installed.exists() => Ok(output(0, "", "")),
+            "up" if due.exists() => Ok(output(0, "up yes\ndue yes\n", "")),
+            "up" => Ok(output(0, "up yes\n", "")),
+            "stop" => Ok(output(0, "", "")),
+            _ => Here.run(args, input, limit),
+        }
+    }
+}
+
+#[test]
+fn a_unit_that_is_another_now_is_put_in_the_place_of_the_old() {
+    let s = Server::new("unit");
+    let machine = Machine {
+        boot: Boot::Systemd,
+        ..MACHINE
+    };
+    let put_up = || {
+        let release = || Ok(s.release("one"));
+        put_up(&Systemd(&s), &machine, &s.agreed, "one", release, &|_| {}).unwrap();
+        let units = fs::read_to_string(s.at("installed")).unwrap();
+        units.matches("[Unit]").count()
+    };
+    assert_eq!((put_up(), put_up()), (1, 1));
+    // As an older zerg left it, while the program runs.
+    fs::write(s.at("zerg-files").join(UNIT), "# zerg\n[Unit]\n").unwrap();
+    assert_eq!((put_up(), put_up()), (2, 2));
+    fs::remove_file(s.at("zerg-files").join(UNIT)).unwrap();
+    assert_eq!((put_up(), put_up()), (3, 3));
+    let unit = unit(&s.agreed);
+    let may = format!(
+        "ProtectSystem=strict\nProtectHome=read-only\nReadWritePaths=-{} -{}\n",
+        s.agreed.program, s.agreed.folder
+    );
+    assert!(unit.contains(&may), "{unit}");
+}
+
+#[test]
+fn a_zerg_that_would_do_anything_else_there_signs_in_again() {
+    let s = Server::new("as-of");
+    let login = Login {
+        address: "192.168.1.20".into(),
+        port: 22,
+        account: "ana".into(),
+    };
+    let mut server = FileServer::of(login, "ssh-ed25519 AAAA".into());
+    let before = server.as_of("an image");
+    server.agreed = Some(s.agreed.clone());
+    assert_ne!(server.as_of("an image"), before);
+    assert_ne!(server.as_of("an image"), server.as_of("another"));
+    let all = server.all_of_it("an image");
+    for part in [
+        RUN,
+        THERE[0],
+        THERE[1],
+        &unit(&s.agreed),
+        &settings(&s.agreed),
+    ] {
+        assert!(all.contains(part), "{part}");
+    }
+}
+
 #[test]
 fn a_run_that_was_stopped_halfway_is_finished() {
     /// A line that is cut while something goes over it.

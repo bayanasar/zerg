@@ -21,9 +21,15 @@ kept() {
 case ${1:-run} in
 run)
 	folder=$(cat "$dir/.folder")
-	# Its disk may come after this.
+	# Its disk may come after this. Whoever started this starts it again, and
+	# that is needed: a service may see only what was mounted before it.
 	[ -d "$folder" ] || echo "waiting for $folder"
-	until [ -d "$folder" ]; do sleep 5; done
+	n=0
+	until [ -d "$folder" ]; do
+		n=$((n + 1))
+		[ "$n" -lt 12 ] || exit 0
+		sleep 5
+	done
 	"$program" prepare "$dir/files.toml"
 	# The page of this release. The channel is pointed to it only if it
 	# points to none yet: after that, an owner moves it.

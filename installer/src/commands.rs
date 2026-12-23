@@ -411,6 +411,9 @@ fn apply_as(
         if let Some(now) = now.filter(|now| *now != e.address && !now.is_loopback()) {
             say(&moved(e.address, now));
         }
+        if let Some(why) = out_of_reach(&answers.entry.bind, e.address, probe::is_here) {
+            return Err(why);
+        }
     }
 
     let mut state = install.state()?;
@@ -763,6 +766,19 @@ fn moved(told: IpAddr, now: IpAddr) -> String {
          If your files are not there, run `zerg install` again: it is told the new one. To\n\
          keep the address from changing, have your router always give this machine the same."
     )
+}
+
+/// Why the file server could not reach the gateway: where the home is kept to
+/// one address, its port is opened at the one the file server knows, and that
+/// may be a router's before this machine.
+fn out_of_reach(bind: &str, told: IpAddr, is_here: impl Fn(IpAddr) -> bool) -> Option<String> {
+    let everywhere = bind.parse().is_ok_and(|b: IpAddr| b.is_unspecified());
+    (!everywhere && !is_here(told)).then(|| {
+        format!(
+            "the file server reaches this machine at {told}, which is not an address of its own, as behind a router. Your home is kept to one address (`entry.bind: {bind}` in {}), so nothing can be opened there. Set it to 0.0.0.0, or put the two machines on one network and run `zerg install` again",
+            install::ANSWERS
+        )
+    })
 }
 
 /// Signs in to a home's file server, as root there if the account may.
@@ -1542,6 +1558,27 @@ mod tests {
             m.dir.join("data").exists(),
             "the data is left to the person"
         );
+    }
+
+    #[test]
+    fn an_address_that_is_a_routers_is_said_where_the_home_keeps_to_one() {
+        let told: IpAddr = "192.0.2.7".parse().unwrap();
+        for (bind, here, fine) in [
+            ("0.0.0.0", false, true),
+            ("::", false, true),
+            ("192.168.7.1", true, true),
+            ("192.168.7.1", false, false),
+            ("127.0.0.1", false, false),
+        ] {
+            let why = out_of_reach(bind, told, |a| {
+                assert_eq!(a, told);
+                here
+            });
+            assert_eq!(why.is_none(), fine, "{bind} {here}: {why:?}");
+        }
+        assert!(probe::is_here("127.0.0.1".parse().unwrap()));
+        // Set aside for examples: no machine has it.
+        assert!(!probe::is_here(told));
     }
 
     #[test]
