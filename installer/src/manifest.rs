@@ -352,6 +352,9 @@ pub enum Root {
     Backup,
     /// The directory of the install itself: its answers and its secrets.
     Install,
+    /// The folder of a household's own files, which its owner chose. It is
+    /// not in the backups.
+    Folder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1146,6 +1149,9 @@ impl Manifest {
                     e.push(at(
                         "only the backup mounts the install, and only to read it".into(),
                     ));
+                }
+                if m.root == Some(Root::Folder) && ctx.files_user.is_none() {
+                    e.push(at("mounts a folder that only a home chooses".into()));
                 }
                 if let Some(o) = &m.owner {
                     let o = expand(o, &ctx).unwrap_or_default();
@@ -2278,5 +2284,13 @@ mod tests {
         for optional in ["office", "gateway", "search"] {
             assert!(names(&a).contains(&optional.to_string()), "{optional}");
         }
+    }
+
+    #[test]
+    fn the_folder_is_a_homes_alone() {
+        let y = BASE.replacen("{ root: data, at: /data,", "{ root: folder, at: /data,", 1);
+        assert_ne!(y, BASE);
+        let e = Manifest::from_yaml(&y).unwrap_err();
+        assert!(e.contains("only a home chooses"), "{e}");
     }
 }

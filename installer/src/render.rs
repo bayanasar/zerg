@@ -40,6 +40,8 @@ const EDGE: &str = "edge";
 pub const PREPARE: &str = "prepare";
 /// How it begins: with whether the data directory is this install's.
 const CLAIM: &str = include_str!("claim.sh");
+/// How it makes the folder of a household's own files.
+const FOLDER: &str = include_str!("folder.sh");
 /// The profile of the containers only the installer runs.
 const TASK: &str = "task";
 /// The label that holds the hash of what configures a container beside its
@@ -244,7 +246,7 @@ struct ComposeService {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ports: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    volumes: Vec<String>,
+    volumes: Vec<Volume>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tmpfs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +266,42 @@ struct ComposeService {
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_grace_period: Option<String>,
     restart: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Volume {
+    /// `source:target`. The engine makes the source if it is not there.
+    Short(String),
+    /// One that has to be there: if a disk is not connected, the container
+    /// does not start, and fills no folder that only has the same path.
+    There {
+        r#type: &'static str,
+        source: String,
+        target: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
+        bind: Bind,
+    },
+}
+
+#[derive(Serialize)]
+struct Bind {
+    create_host_path: bool,
+}
+
+impl Volume {
+    fn there(source: &str, target: &str, read_only: bool) -> Volume {
+        Volume::There {
+            r#type: "bind",
+            source: source.into(),
+            target: target.into(),
+            read_only,
+            bind: Bind {
+                create_host_path: false,
+            },
+        }
+    }
 }
 
 /// Where a container's messages go. Docker's default keeps them for ever,
@@ -389,6 +427,12 @@ impl Renderer<'_> {
             self.a.data_dir,
             mount.data.as_deref()?
         ))
+    }
+
+    /// Where the household's own files are.
+    fn folder(&self) -> &str {
+        let home = self.a.home.as_ref();
+        &home.expect("checked: a home's answers").folder
     }
 
     fn image(&self, c: &Container) -> Result<String, String> {
@@ -539,7 +583,8 @@ impl Renderer<'_> {
                 (d.name.clone(), condition)
             })
             .collect();
-        if c.mounts.iter().any(|mt| mt.owner.is_some()) {
+        let made = |mt: &Mount| mt.owner.is_some() || mt.root == Some(Root::Folder);
+        if c.mounts.iter().any(made) {
             depends_on.insert(PREPARE.into(), DONE);
         }
 
@@ -547,6 +592,9 @@ impl Renderer<'_> {
             .m
             .mounts(c, a)
             .map(|mt| {
+                if mt.root == Some(Root::Folder) {
+                    return Volume::there(self.folder(), &mt.at, mt.read_only);
+                }
                 let (source, ro) = match (&mt.data, &mt.file, mt.root) {
                     (Some(_), _, _) => (self.data_path(s, mt).expect("data"), mt.read_only),
                     (_, Some(f), _) => (format!("./{}", config_path(c, f)), true),
@@ -554,9 +602,10 @@ impl Renderer<'_> {
                     (_, _, Some(Root::Backup)) => (a.backup_dir.clone(), mt.read_only),
                     // Compose takes it from where the project is.
                     (_, _, Some(Root::Install)) => (".".into(), true),
+                    (_, _, Some(Root::Folder)) => unreachable!("mounted above"),
                     _ => unreachable!("a validated mount has a source"),
                 };
-                format!("{source}:{}{}", mt.at, if ro { ":ro" } else { "" })
+                Volume::Short(format!("{source}:{}{}", mt.at, if ro { ":ro" } else { "" }))
             })
             .collect();
 
@@ -629,11 +678,13 @@ impl Renderer<'_> {
     fn prepare(&self) -> Result<ComposeService, String> {
         let ctx = self.m.context(self.a, self.network);
         let mut owned = BTreeSet::new();
+        let mut beside = false;
         for (s, c) in self.m.wanted(self.a) {
             for mt in &c.mounts {
                 if let Some((path, owner)) = self.data_path(s, mt).zip(mt.owner.as_ref()) {
                     owned.insert((path, expand(owner, &ctx)?));
                 }
+                beside |= mt.root == Some(Root::Folder);
             }
         }
         let (_, helper) = self
@@ -649,6 +700,19 @@ impl Renderer<'_> {
             let p = inside(p);
             script += &format!("\nmkdir -p {p}\nchown {owner} {p}");
         }
+        let mut volumes = vec![Volume::Short(format!("{}:/zerg-data", self.a.data_dir))];
+        if let (true, Some(home)) = (beside, &self.a.home) {
+            let (dir, name) = home.folder.rsplit_once('/').expect("an absolute path");
+            let dir = if dir.is_empty() { "/" } else { dir };
+            volumes.push(Volume::Short(format!("{dir}:/zerg-folder")));
+            let word = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+            script += &format!(
+                "\n{FOLDER}folder {} {} {}",
+                word(&home.folder),
+                word(&format!("/zerg-folder/{name}")),
+                home.files_user
+            );
+        }
         Ok(ComposeService {
             image: self.image(helper)?,
             // What follows it are its arguments: none, unless it is asked
@@ -659,7 +723,7 @@ impl Renderer<'_> {
                 literal(&script),
                 PREPARE.into(),
             ]),
-            volumes: vec![format!("{}:/zerg-data", self.a.data_dir)],
+            volumes,
             network_mode: Some("none"),
             mem_limit: "128m".into(),
             restart: "no",
@@ -1502,5 +1566,43 @@ mod tests {
         let y = compose(&manifest(), &answers());
         assert!(y.contains("\"$$VALKEY_PASSWORD\""));
         assert!(!y.contains(" $VALKEY_PASSWORD"));
+    }
+
+    /// The job that makes the folder, run as it is on a machine of its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_the_household_is_made_once() {
+        use std::process::Command;
+        let dir = Scratch::new("render-folder");
+        let (data, disk) = (dir.join("data"), dir.join("disk"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&disk).unwrap();
+        let made = disk.join("it's pub");
+        let me = {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(&*disk).unwrap();
+            format!("{}:{}", m.uid(), m.gid())
+        };
+        let run = |folder: &str| {
+            let script = FOLDER.replace("/zerg-data", data.to_str().unwrap());
+            let out = Command::new("sh")
+                .args(["-ec", &format!("{script}\nfolder \"$@\""), "sh", folder])
+                .args([made.to_str().unwrap(), me.as_str()])
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8(out.stderr).unwrap())
+        };
+        assert_eq!(run("/srv/pub").0, Some(0));
+        assert!(made.is_dir());
+        assert_eq!(run("/srv/pub"), (Some(0), String::new()));
+        // Its disk is gone.
+        std::fs::remove_dir(&made).unwrap();
+        let (code, said) = run("/srv/pub");
+        assert_eq!(code, Some(6));
+        assert!(said.contains("connect the disk"), "{said}");
+        assert!(!made.exists());
+        // Another was chosen.
+        assert_eq!(run("/srv/other").0, Some(0));
+        assert!(made.is_dir());
     }
 }
