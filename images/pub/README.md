@@ -27,6 +27,8 @@ Everything comes from public repositories, each at the version that the
 | `zerg-names` | `names/` here |
 
 The programs are static, for musl, on Alpine Linux with SQLite's own shell.
+`kuri-pub-files` is in the image three times more, in `/file-server/`, for
+file servers with an x86-64, an ARMv7 or a 64-bit ARM processor.
 Nothing in the image runs as root: an install says which user each container
 is.
 

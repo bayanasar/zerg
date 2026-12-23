@@ -64,6 +64,9 @@ pub trait Engine {
     fn task(&self, container: &str, args: &[&str], input: &[u8]) -> Result<Output, String>;
     /// Runs a command in a container that is up.
     fn exec(&self, container: &str, command: &[&str], input: &[u8]) -> Result<Output, String>;
+    /// Copies what is at each path in an image into a directory that is not
+    /// there yet. Nothing of the image is run.
+    fn copy_out(&self, image: &str, what: &[(&str, &Path)]) -> Result<Output, String>;
     /// The last messages of a container.
     fn logs(&self, container: &str, lines: u32) -> String;
     /// Whether the engine stopped it for taking more memory than it may.
@@ -240,6 +243,23 @@ impl Engine for Docker {
             true => Err(format!("{container} does not run: `zerg apply` starts it")),
             false => Ok(out),
         }
+    }
+
+    fn copy_out(&self, image: &str, what: &[(&str, &Path)]) -> Result<Output, String> {
+        let name = self.task_name("copy");
+        let gone = || self.docker(&["rm", "--force", "--volumes", &name], STOP_LIMIT);
+        gone()?;
+        let create = ["create", "--pull", "never", "--network", "none", "--name"];
+        let mut out = self.docker(&[&create[..], &[&name, image]].concat(), ASK_LIMIT)?;
+        for (from, to) in what {
+            if out.ok() {
+                let from = format!("{name}:{from}");
+                let to = to.to_string_lossy();
+                out = self.docker(&["cp", &from, &to], PULL_LIMIT)?;
+            }
+        }
+        gone()?;
+        Ok(out)
     }
 
     fn logs(&self, container: &str, lines: u32) -> String {

@@ -17,15 +17,17 @@ use crate::blueprint::Blueprint;
 use crate::browser::Browser;
 use crate::engine::{Docker, Engine};
 use crate::facts::Facts;
+use crate::file_server::{self, FileServer};
 use crate::files::{self, Mode};
 use crate::home::{self, Home};
 use crate::install::{self, Install, State, Which};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Role};
 use crate::plan;
 use crate::probe;
 use crate::release;
 use crate::render::unix_only;
 use crate::secrets::Secrets;
+use crate::ssh::{self, Refused, Session};
 use crate::verify::{self, Check, Verify, Web};
 use crate::{BLOCKED, FAILED};
 
@@ -712,6 +714,116 @@ impl Outside {
         say("\nNobody opened it, and it no longer works. `zerg link` gives another.");
         Ok(())
     }
+}
+
+/// What is known of a home's file server.
+const FILE_SERVER: &str = "file-server.yaml";
+
+/// `zerg file-server`: puts the program beside the files on a machine of
+/// their own, all but its pairing (see [`file_server`]).
+pub fn file_server(dir: &Path) -> Result<u8, String> {
+    let install = open(dir)?;
+    let answers = install.answers()?;
+    if answers.home.is_none() {
+        return Err("only a home can have its files on a file server".into());
+    }
+    let manifest = release::manifest(answers.tier)?;
+    let (_, pub_) = manifest
+        .with_role(Role::Gateway)
+        .expect("checked: a home has a gateway");
+    let engine = Docker::new(install.dir(), &answers.project);
+    let image = manifest.image(pub_, &answers).unwrap_or_default();
+    let id = engine
+        .image_id(&image)?
+        .ok_or_else(|| format!("{image} is not on this machine: `zerg apply` gets it first"))?;
+
+    let (mut input, mut output) = (io::stdin().lock(), io::stderr());
+    let asking = |e: io::Error| format!("file-server: {e}");
+    let path = install.dir().join(FILE_SERVER);
+    let at = |e: String| format!("{}: {e}", path.display());
+    let mut server = match fs::read_to_string(&path) {
+        Ok(text) => FileServer::from_yaml(&text).map_err(at)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let login = file_server::ask_login(&mut input, &mut output).map_err(asking)?;
+            let host_key = login.offered_key()?;
+            let shown = ssh::fingerprint(&host_key)?;
+            let kind = host_key.split(' ').next().unwrap_or_default();
+            if !file_server::confirm_key(&mut input, &mut output, &login, kind, &shown)
+                .map_err(asking)?
+            {
+                return Err("nothing was sent to it, and no password was asked for".into());
+            }
+            FileServer::of(login, host_key)
+        }
+        Err(e) => return Err(at(e.to_string())),
+    };
+    let keep = |s: &FileServer| files::write(&path, &s.to_yaml(), Mode::Private).map(|_| ());
+    keep(&server)?;
+
+    let login = &server.login;
+    say(&format!(
+        "\nSigning in as {} at {}. If that takes a password, `ssh` asks for it now, and\nit is kept nowhere.",
+        login.account, login.address
+    ));
+    let mut there = Session::open(login, &server.host_key).map_err(|refused| match refused {
+        Refused::OtherKey(e) => format!(
+            "{e}.\nIf you set the file server up anew, remove {} and run this again",
+            path.display()
+        ),
+        Refused::Not(e) => e,
+    })?;
+    let mut machine = file_server::about(&there)?;
+    if !machine.root && machine.sudo {
+        let question = format!(
+            "Password of {} for sudo, or Enter to go on without: ",
+            login.account
+        );
+        if there.as_root(|| password(&question))? {
+            machine = file_server::about(&there)?;
+        }
+    }
+    if !machine.root {
+        say(&format!(
+            "\nThis goes on as {}, without root. The files are then that account's, and so are\nthe program and its keys.",
+            login.account
+        ));
+    }
+    let agreed = file_server::agree(&mut input, &mut output, &there, &server, &machine)?;
+    say(&file_server::summary(&server, &machine, &agreed));
+    if !file_server::agreed(&mut input, &mut output).map_err(asking)? {
+        say("Nothing was changed there.");
+        return Ok(0);
+    }
+    server.agreed = Some(agreed);
+    keep(&server)?;
+    let agreed = server.agreed.as_ref().expect("just now");
+
+    let held = format!("{id} {}", machine.processor);
+    let work = install.dir().join(".file-server");
+    let release = || file_server::release(&engine, &image, machine.processor, held.clone(), &work);
+    file_server::put_up(&there, &machine, agreed, &held, release, &say)?;
+    say(&format!(
+        "\nThe program is on {}, and its folders work.",
+        server.login.address
+    ));
+    if let Some(how) = file_server::at_boot(&machine, agreed) {
+        say(&format!("\nOne thing is yours to do. {how}"));
+    }
+    say("\nIt is not part of your home yet: this version of the gateway cannot be reached\nfrom another machine, so it was given no ticket, and waits for one.");
+    Ok(0)
+}
+
+/// Asks for a password that may not be needed: none if nothing is typed.
+#[cfg(unix)]
+fn password(question: &str) -> Result<Option<String>, String> {
+    let typed = rpassword::prompt_password(question)
+        .map_err(|_| "there is no terminal to ask for the password on".to_string())?;
+    Ok(Some(typed).filter(|p| !p.is_empty()))
+}
+
+#[cfg(not(unix))]
+fn password(_: &str) -> Result<Option<String>, String> {
+    Ok(None)
 }
 
 /// A new link to the setup page, for an owner who lost every device, or did

@@ -471,7 +471,7 @@ fn valid_domain(d: &str) -> bool {
 }
 
 const PERSON_TEXT: &str = "1 to 100 characters on one line";
-const PATH: &str = "an absolute Linux path, written plainly, without `:`, `$` or spaces";
+pub const PATH: &str = "an absolute Linux path, written plainly, without `:`, `$` or spaces";
 const NAME: &str = "1 to 64 small letters, digits and `-`, and not begin with `-`";
 
 /// A name in the household, as its log and its gateway take one.
@@ -922,7 +922,7 @@ fn ask_port(
 
 /// The same test as `Answers::check`, so a path is refused when asked,
 /// not after every other question.
-fn absolute(s: &str) -> Result<String, &'static str> {
+pub fn absolute(s: &str) -> Result<String, &'static str> {
     (normal_absolute(s) && composable(s))
         .then(|| s.to_string())
         .ok_or(PATH)
@@ -945,7 +945,7 @@ fn yes_no(s: &str) -> Result<bool, &'static str> {
     }
 }
 
-fn ask_until<T>(
+pub fn ask_until<T>(
     input: &mut impl BufRead,
     output: &mut impl Write,
     question: &str,

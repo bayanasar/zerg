@@ -60,6 +60,25 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         /target/release/kuri-pub-files /target/release/kuri-pub-follow \
         /target/release/kuri-pub-library
 
+# The program beside the files once more, for a file server of its own: the
+# processor of a NAS is seldom this machine's. Zig is the C compiler and the
+# linker here, since it has musl for each of them.
+FROM rust AS file-server
+RUN apk add --no-cache zig \
+    && cargo install --locked cargo-zigbuild@0.25.0 \
+    && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        armv7-unknown-linux-musleabihf
+COPY --from=kuri-pub / /src
+WORKDIR /src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        armv7-unknown-linux-musleabihf; do \
+        cargo zigbuild --release --locked --jobs "$JOBS" --target "$target" -p kuri-pub-files \
+        && install -D -t "/out/${target%%-*}" "/target/$target/release/kuri-pub-files" \
+        || exit 1; \
+    done
+
 FROM rust AS names
 COPY . /src
 WORKDIR /src
@@ -116,5 +135,7 @@ COPY --from=dot /out/ /usr/local/bin/
 COPY --from=pub /out/ /usr/local/bin/
 COPY --from=names /out/ /usr/local/bin/
 COPY --from=versioned /pages/ /pages/
+# `zerg file-server` takes these out; nothing here runs them.
+COPY --from=file-server /out/ /file-server/
 # Nobody of the machine's; an install says who runs each container.
 USER 10001:10001

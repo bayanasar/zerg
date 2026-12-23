@@ -8,6 +8,7 @@
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::{json, Value};
@@ -546,6 +547,18 @@ impl Engine for Fake {
         })
     }
 
+    fn copy_out(&self, image: &str, what: &[(&str, &Path)]) -> Result<Output, String> {
+        let from: Vec<&str> = what.iter().map(|(from, _)| *from).collect();
+        if let Err(broken) = self.act(format!("copy {image} {}", from.join(" "))) {
+            return Ok(broken);
+        }
+        for (from, to) in what {
+            std::fs::create_dir(to).unwrap();
+            std::fs::write(to.join("from"), from).unwrap();
+        }
+        Ok(output(0, "", ""))
+    }
+
     fn logs(&self, container: &str, _: u32) -> String {
         self.world()
             .messages
@@ -592,6 +605,9 @@ impl Engine for Rc<Fake> {
     }
     fn exec(&self, container: &str, command: &[&str], input: &[u8]) -> Result<Output, String> {
         (**self).exec(container, command, input)
+    }
+    fn copy_out(&self, image: &str, what: &[(&str, &Path)]) -> Result<Output, String> {
+        (**self).copy_out(image, what)
     }
     fn logs(&self, container: &str, lines: u32) -> String {
         (**self).logs(container, lines)

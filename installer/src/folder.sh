@@ -3,14 +3,14 @@
 # that is not is made, once: if it was there before, its disk is not
 # connected, and what is written now would be under it when it is again.
 folder() {
-	known=/zerg-data/.folder
+	known=${known:-/zerg-data/.folder}
 	if [ ! -d "$2" ]; then
 		if [ -e "$known" ] && [ "$(cat "$known")" = "$1" ]; then
 			echo "$1 is not there, and it was before: connect the disk it is on, or make the folder yourself to begin with an empty one" >&2
 			exit 6
 		fi
 		mkdir "$2"
-		chown "$3" "$2"
+		chown -h "$3" "$2"
 	fi
 	[ -e "$known" ] && [ "$(cat "$known")" = "$1" ] || printf '%s\n' "$1" > "$known"
 }

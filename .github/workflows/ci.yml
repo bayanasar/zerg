@@ -33,6 +33,14 @@ jobs:
             $SUDO apt-get update -qq
             $SUDO apt-get install -y -qq postgresql
           fi
+      # So do the installer's, an SSH server that stands for a file server.
+      - name: OpenSSH for the tests
+        run: |
+          if ! ls /usr/sbin/sshd >/dev/null 2>&1; then
+            SUDO=$(command -v sudo || true)
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq openssh-server
+          fi
       - name: Tests
         run: cargo test --offline --locked
       # The Windows probe only compiles for Windows; check it here.
