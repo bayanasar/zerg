@@ -15,7 +15,7 @@ program=$dir/bin/kuri-pub-files
 kept() {
 	[ -s "$dir/pid" ] || return 1
 	pid=$(cat "$dir/pid")
-	tr '\0' ' ' < "/proc/$pid/cmdline" 2> /dev/null | grep -qF "$dir/run keep "
+	{ tr '\0' ' ' < "/proc/$pid/cmdline"; } 2> /dev/null | grep -qF "$dir/run keep "
 }
 
 case ${1:-run} in

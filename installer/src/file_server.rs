@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::answers::{ask_until, plain, under, Share};
 use crate::engine::Engine;
-use crate::facts::scrub;
+use crate::facts::{scrub, scrub_lines};
 use crate::files;
 use crate::process::{self, Failure, Group, Output};
 use crate::ssh::{self, Login, Session};
@@ -174,7 +174,7 @@ type Said = BTreeMap<String, String>;
 fn ask(there: &dyn There, args: &[&str], input: &[u8], limit: Duration) -> Result<Said, String> {
     let out = there.run(args, input, limit)?;
     if !out.ok() {
-        let why = scrub(out.stderr.trim());
+        let why = scrub_lines(&out.stderr);
         return Err(match why.is_empty() {
             true => format!("the file server could not do `{}`", args[0]),
             false => format!("on the file server: {why}"),

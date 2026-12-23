@@ -408,7 +408,7 @@ fn apply_as(
     if let Some(e) = answers.home.as_ref().and_then(|h| h.elsewhere.as_ref()) {
         let server = FileServer::read(install.dir())?;
         let now = server.and_then(|s| probe::address_towards(&s.login.address));
-        if let Some(now) = now.filter(|now| *now != e.address) {
+        if let Some(now) = now.filter(|now| *now != e.address && !now.is_loopback()) {
             say(&moved(e.address, now));
         }
     }
@@ -671,7 +671,7 @@ impl Outside {
         let server = install.state()?.home.and_then(|h| h.file_server);
         if let Some(how) = server.and_then(|s| s.at_boot) {
             say(&format!(
-                "\nIf you have not done it yet, one thing is yours to do, so that your files are\nthere again when the file server was switched off. {how}"
+                "\nIf you have not done it yet, one thing is yours to do, so that your files are\nthere again when the file server was switched off.\n\n{how}"
             ));
         }
         let owners = home.owners(engine)?;

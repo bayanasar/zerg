@@ -169,6 +169,16 @@ pub fn scrub(message: &str) -> String {
     words.join(" ").chars().take(300).collect()
 }
 
+/// Every line without the credentials a URL in it may have, and not too
+/// long; empty lines go.
+pub fn scrub_lines(text: &str) -> String {
+    text.lines()
+        .map(|l| scrub(l.trim_end()))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

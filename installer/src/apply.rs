@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
-use crate::facts::scrub;
+use crate::facts::{scrub, scrub_lines};
 use crate::file_server::{self, FileServer, Known, Reached};
 use crate::home::{Home, Remembered, Settled};
 use crate::install::{self, Install, State};
@@ -496,16 +496,6 @@ fn down(s: &Seen) -> bool {
 fn indent(text: &str) -> String {
     text.lines()
         .map(|l| format!("  {l}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Every line without the credentials a URL in it may have, and not too
-/// long; empty lines go.
-fn scrub_lines(text: &str) -> String {
-    text.lines()
-        .map(|l| scrub(l.trim_end()))
-        .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }

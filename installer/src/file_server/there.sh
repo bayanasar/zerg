@@ -167,6 +167,17 @@ folder_make) # DIR PATH USER: the household's folder, whose it is said to be.
 	owner=$(id -u -- "$3"):$(id -g -- "$3")
 	known=$1/.folder
 	folder "$2" "$2" "$owner"
+	# What is in it is that user's to make, so that root makes nothing where
+	# the user could have the way lead elsewhere, as in their own home. What
+	# cannot be made like this, `prepare` makes or says why.
+	if [ "$(id -u)" = 0 ]; then
+		# The store is for no one else, as the program makes it too.
+		for made in 700:store 755:delivered; do
+			at=$2/${made#*:}
+			[ -e "$at" ] ||
+				su -s /bin/sh "$3" -c 'mkdir -m "$1" "$2"' sh "${made%%:*}" "$at" >&2 || :
+		done
+	fi
 	;;
 
 prepare) # DIR
