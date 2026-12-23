@@ -9,6 +9,7 @@
 //! A ticket lets whoever has it in. One goes from the gateway to the
 //! program it is for, through this program's memory, and nowhere else.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,9 @@ pub struct Home {
     /// The containers of the gateway and of setup.
     pub gateway: String,
     pub setup: String,
+    /// The image of the gateway, which has the program for a file server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Who is let in by the gateway, and as what.
     pub paired: Vec<Paired>,
 }
@@ -75,6 +79,22 @@ pub struct Remembered {
     /// added again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
+    /// The file server, once what runs there was let in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_server: Option<Settled>,
+}
+
+/// A file server that is as it should be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settled {
+    /// Where the programs there look for the gateway.
+    pub address: IpAddr,
+    /// Everything it was brought to, as a digest. As long as that is the
+    /// same, nobody has to sign in there again.
+    pub as_of: String,
+    /// What a person has to do there so that it starts with that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_boot: Option<String>,
 }
 
 /// The household, as far as it is read here.
@@ -128,6 +148,9 @@ impl Home {
         Some(Home {
             gateway: of(Role::Gateway)?,
             setup: of(Role::HomeSetup)?,
+            image: m
+                .with_role(Role::Gateway)
+                .and_then(|(_, c)| m.image(c, answers)),
             paired: m
                 .wanted(answers)
                 .flat_map(|(_, c)| {
@@ -211,20 +234,25 @@ impl Home {
         Ok(())
     }
 
-    fn leave_ticket(&self, engine: &dyn Engine, p: &Paired) -> Result<(), String> {
-        let mut ask = GATEWAY.to_vec();
-        ask.push("pair");
-        ask.extend(p.words.iter().map(String::as_str));
+    /// Asks the gateway for a ticket for `who`, in the words of its `pair`
+    /// command.
+    pub fn ticket(&self, engine: &dyn Engine, words: &[&str], who: &str) -> Result<String, String> {
+        let ask = [&GATEWAY[..], &["pair"], words].concat();
         let out = engine.exec(&self.gateway, &ask, b"")?;
         let ticket = out.stdout.trim();
         // What it printed is not shown: it may be the ticket.
         if !out.ok() || ticket.is_empty() {
             return Err(format!(
-                "the gateway gave no ticket for {}: {}",
-                p.container,
+                "the gateway gave no ticket for {who}: {}",
                 scrub(out.stderr.trim())
             ));
         }
+        Ok(ticket.to_string())
+    }
+
+    fn leave_ticket(&self, engine: &dyn Engine, p: &Paired) -> Result<(), String> {
+        let words: Vec<&str> = p.words.iter().map(String::as_str).collect();
+        let ticket = self.ticket(engine, &words, &p.container)?;
         let command = ["sh", "-c", LEAVE, "leave", &p.ticket];
         let left = engine.exec(&p.container, &command, ticket.as_bytes())?;
         match left.ok() {

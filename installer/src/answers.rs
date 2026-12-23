@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -94,8 +95,62 @@ pub struct Home {
     /// `store`, and what a PC is to take from it, in `delivered`. It is the
     /// household's own, and not in the backups.
     pub folder: String,
-    /// `uid:gid` of whoever that folder is.
+    /// `uid:gid` of whoever the folder is that is mounted from this machine.
     pub files_user: String,
+    /// Set where the files are on another machine, a file server: `folder`
+    /// is there then, and what changes files runs there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsewhere: Option<Elsewhere>,
+}
+
+/// What this machine has to do with files that are on another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Elsewhere {
+    /// This machine's address, as the file server reaches it.
+    pub address: IpAddr,
+    /// A folder of the file server's that this machine sees. Books are read
+    /// through it, and without one there is no library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
+}
+
+impl Default for Elsewhere {
+    /// One whose file server nobody spoke to yet.
+    fn default() -> Elsewhere {
+        Elsewhere {
+            address: Ipv4Addr::UNSPECIFIED.into(),
+            share: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    /// Where it is mounted here, and which folder it is there.
+    pub here: String,
+    pub there: String,
+}
+
+impl Home {
+    /// The folder of this machine that has the files, or some of them: what
+    /// is mounted in containers.
+    pub fn folder_here(&self) -> Option<&str> {
+        match &self.elsewhere {
+            None => Some(&self.folder),
+            Some(e) => e.share.as_ref().map(|s| s.here.as_str()),
+        }
+    }
+
+    /// The same folder by the name it has where the drive runs: in its
+    /// container, or on the file server.
+    pub fn folder_there(&self) -> &str {
+        match self.elsewhere.as_ref().and_then(|e| e.share.as_ref()) {
+            None => "/files",
+            Some(share) => &share.there,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +183,7 @@ impl Default for Home {
             reach: Reach::Home,
             folder: "/srv/pub".into(),
             files_user: "1000:1000".into(),
+            elsewhere: None,
         }
     }
 }
@@ -271,6 +327,16 @@ impl Answers {
         self.home.is_some() && self.portal_domain.ends_with(LOCAL) && !self.entry.loopback()
     }
 
+    /// Whether the household's files are on this machine.
+    pub fn files_here(&self) -> bool {
+        matches!(&self.home, Some(h) if h.elsewhere.is_none())
+    }
+
+    /// Whether this machine sees any of them.
+    pub fn files_seen(&self) -> bool {
+        matches!(&self.home, Some(h) if h.folder_here().is_some())
+    }
+
     pub fn from_yaml(text: &str) -> Result<Answers, String> {
         let a: Answers = serde_norway::from_str(text).map_err(|e| format!("answers: {e}"))?;
         a.check()?;
@@ -386,11 +452,24 @@ impl Answers {
         if !normal_absolute(&h.folder) || !composable(&h.folder) {
             return wrong(format!("home's folder {:?} must be {PATH}", h.folder));
         }
-        for kept in [&self.data_dir, &self.backup_dir] {
-            if under(&h.folder, kept) || under(kept, &h.folder) {
+        if let Some(e) = &h.elsewhere {
+            if e.address.is_unspecified() || e.address.is_multicast() {
                 return wrong(format!(
-                    "home's folder {:?} must be apart from data_dir and backup_dir",
-                    h.folder
+                    "home's elsewhere: {} is no address the file server can reach this machine at",
+                    e.address
+                ));
+            }
+            for path in e.share.iter().flat_map(|s| [&s.here, &s.there]) {
+                if let Err(why) = plain(path) {
+                    return wrong(format!("home's share {path:?} must be {why}"));
+                }
+            }
+        }
+        for kept in [&self.data_dir, &self.backup_dir] {
+            let mine = h.folder_here();
+            if let Some(f) = mine.filter(|f| under(f, kept) || under(kept, f)) {
+                return wrong(format!(
+                    "home's folder {f:?} must be apart from data_dir and backup_dir"
                 ));
             }
         }
@@ -625,16 +704,46 @@ fn ask_home(
 
     writeln!(
         output,
-        "\npub keeps what you give it in a folder of this machine, best on a disk with room\n\
-         to grow. It sees nothing else of what is here."
+        "\nWhere are your files to be?\n  \
+         here  in a folder of this machine\n  \
+         nas   on another machine of your home that has the disks, as a NAS. You need an\n        \
+         account there, and SSH switched on in its settings."
     )?;
-    home.folder = ask_until(
+    let on_nas = ask_until(
         input,
         output,
-        "Folder for your files",
-        &home.folder,
-        absolute,
+        "here or nas",
+        match home.elsewhere {
+            None => "here",
+            Some(_) => "nas",
+        },
+        |s| match s {
+            "here" => Ok(false),
+            "nas" => Ok(true),
+            _ => Err("here or nas"),
+        },
     )?;
+    if on_nas {
+        // The rest is asked once the machine was signed in to.
+        home.elsewhere.get_or_insert_default();
+    } else {
+        // What it was called there is nothing here.
+        if home.elsewhere.take().is_some() {
+            home.folder = Home::default().folder;
+        }
+        writeln!(
+            output,
+            "\npub keeps what you give it in one folder, best on a disk with room to grow. It\n\
+             sees nothing else of what is here."
+        )?;
+        home.folder = ask_until(
+            input,
+            output,
+            "Folder for your files",
+            &home.folder,
+            absolute,
+        )?;
+    }
 
     writeln!(
         output,
@@ -749,9 +858,14 @@ fn ask_ports(
     Ok(())
 }
 
-/// The answers, if they go together.
+/// The answers, if they go together. What the file server still has to say is
+/// looked at once it did, by whoever asks it.
 fn checked(output: &mut impl Write, a: Answers) -> std::io::Result<Answers> {
-    if let Err(e) = a.check() {
+    let mut so_far = a.clone();
+    if let Some(home) = &mut so_far.home {
+        home.elsewhere.take_if(|e| e.address.is_unspecified());
+    }
+    if let Err(e) = so_far.check() {
         writeln!(output, "{e}")?;
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e));
     }
@@ -937,6 +1051,17 @@ pub fn yes(
     ask_until(input, output, question, "yes", yes_no)
 }
 
+/// A path that is written into a shell script, a unit of systemd's and a
+/// TOML file, and means itself in each.
+pub fn plain(s: &str) -> Result<String, &'static str> {
+    let path = absolute(s)?;
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@".contains(c);
+    match path.chars().all(plain) {
+        true => Ok(path),
+        false => Err(PATH),
+    }
+}
+
 fn yes_no(s: &str) -> Result<bool, &'static str> {
     match s {
         "yes" | "y" => Ok(true),
@@ -1075,7 +1200,6 @@ mod tests {
     fn asked(input: &str, about: &Asking, before: Answers) -> (Answers, String) {
         let mut out = Vec::new();
         let a = ask(&mut input.as_bytes(), &mut out, about, before).unwrap();
-        a.check().unwrap();
         (a, String::from_utf8(out).unwrap())
     }
 
@@ -1328,7 +1452,7 @@ mod tests {
 
     #[test]
     fn a_home_takes_a_name_and_yes_to_the_rest() {
-        let (a, out) = asked("Ana Maria\n\n\n\n", &Asking::default(), at_home());
+        let (a, out) = asked("Ana Maria\n\n\n\n\n", &Asking::default(), at_home());
         let home = a.home.clone().unwrap();
         assert_eq!(
             home.owner,
@@ -1353,31 +1477,70 @@ mod tests {
             assert!(!out.contains(word), "{word}: {out}");
         }
         // Asked again, it keeps what was answered.
-        let again = asked("\n\n\n\n", &Asking::default(), a.clone()).0;
+        let again = asked("\n\n\n\n\n", &Asking::default(), a.clone()).0;
         assert_eq!(again, a);
         // Their name in the records stays, whatever they are called now.
-        let called = asked("Mia\n\n\n\n", &Asking::default(), a).0;
+        let called = asked("Mia\n\n\n\n\n", &Asking::default(), a).0;
         assert_eq!(called.home.unwrap().owner.unwrap().name, "ana-maria");
     }
 
     #[test]
     fn a_name_in_other_letters_is_asked_for_in_these() {
-        let (a, out) = asked("娜娜\nNana\nnana\n\n\n\n", &Asking::default(), at_home());
+        let (a, out) = asked("娜娜\nNana\nnana\n\n\n\n\n", &Asking::default(), at_home());
         assert_eq!(a.home.unwrap().owner.unwrap().name, "nana");
         assert!(out.contains("that must be 1 to 64 small letters"), "{out}");
     }
 
     #[test]
     fn a_home_reached_from_anywhere_needs_a_name_of_its_own() {
-        let lines = "Ana\n\nanywhere\nhome.local\nhome\nHome.example.com\n\n";
+        let lines = "Ana\n\n\nanywhere\nhome.local\nhome\nHome.example.com\n\n";
         let (a, out) = asked(lines, &Asking::default(), at_home());
         assert_eq!(a.public_url("setup"), "https://setup.home.example.com");
         assert_eq!(out.matches("that must be a").count(), 2, "{out}");
         assert!(!a.own_certificates() && !a.local_names());
         // Back at home, it has the name that needs nothing.
-        let back = asked("\n\nhome\n\n", &Asking::default(), a).0;
+        let back = asked("\n\n\nhome\n\n", &Asking::default(), a).0;
         assert_eq!(back.portal_domain, "home.local");
         assert!(back.own_certificates() && back.local_names());
+    }
+
+    #[test]
+    fn a_homes_files_may_be_on_another_machine() {
+        // Its folder is not asked here: that machine is looked at first.
+        let (a, out) = asked("Ana\nnas\n\n\n", &Asking::default(), at_home());
+        assert!(!out.contains("Folder for your files"), "{out}");
+        assert!(!a.files_here() && !a.files_seen());
+        assert!(a.check().unwrap_err().contains("is no address"));
+        let mut far = a;
+        let home = far.home.as_mut().unwrap();
+        home.folder = "/volume1/pub".into();
+        let elsewhere = home.elsewhere.as_mut().unwrap();
+        elsewhere.address = "192.168.1.10".parse().unwrap();
+        // What is there by the name of a directory here is not that.
+        far.home.as_mut().unwrap().folder = "/srv/zerg/pub".into();
+        assert_eq!(far.check(), Ok(()));
+        let share = |here: &str, there: &str| {
+            let mut a = far.clone();
+            let elsewhere = a.home.as_mut().unwrap().elsewhere.as_mut();
+            elsewhere.unwrap().share = Some(Share {
+                here: here.into(),
+                there: there.into(),
+            });
+            a
+        };
+        let seen = share("/mnt/nas", "/volume1");
+        assert_eq!(seen.check(), Ok(()));
+        assert!(seen.files_seen() && !seen.files_here());
+        assert_eq!(Answers::from_yaml(&seen.to_yaml()), Ok(seen.clone()));
+        assert!(share("/srv/zerg/nas", "/volume1").check().is_err());
+        assert!(share("/mnt/nas", "/volume1\"\nx = \"").check().is_err());
+        // Asked again, it still is; and brought back here, it begins with a
+        // folder of this machine's.
+        let (again, _) = asked("\n\n\n\n", &Asking::default(), seen.clone());
+        assert_eq!(again.home, seen.home);
+        let (back, _) = asked("\nhere\n\n\n\n", &Asking::default(), seen);
+        assert!(back.files_here());
+        assert_eq!(back.home.unwrap().folder, "/srv/pub");
     }
 
     #[test]

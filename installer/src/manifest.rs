@@ -125,6 +125,24 @@ pub enum When {
     OwnCertificates,
     /// Only if whoever has one of its names answers for it by itself.
     LocalNames,
+    /// Only if the household's files are on this machine.
+    FilesHere,
+    /// Only if this machine sees any of them: it has them, or a share does.
+    FilesSeen,
+}
+
+/// The port a home's gateway is reached at from another machine, as its
+/// manifest has it.
+pub const LINK_PORT: u16 = 4455;
+
+/// How a home's gateway is reached by a program on another machine.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromOutside {
+    /// Which of its ports, by name. It is published as it is, for UDP.
+    pub port: String,
+    /// The option that tells it at which address and port it is found.
+    pub option: String,
 }
 
 /// An image that a release's bundle brought to this machine, as its list has
@@ -188,6 +206,10 @@ pub struct Container {
     /// Ports published on the machine, by name. The entry's alone.
     #[serde(default)]
     pub publish: Vec<String>,
+    /// The gateway's alone, and only where the household's files are on
+    /// another machine.
+    #[serde(default)]
+    pub from_outside: Option<FromOutside>,
     /// Whether it may reach outside the machine.
     #[serde(default)]
     pub egress: bool,
@@ -595,6 +617,8 @@ impl Service {
             Some(When::Search) => answers.search,
             Some(When::OwnCertificates) => answers.own_certificates(),
             Some(When::LocalNames) => answers.local_names(),
+            Some(When::FilesHere) => answers.files_here(),
+            Some(When::FilesSeen) => answers.files_seen(),
         }
     }
 
@@ -633,6 +657,8 @@ pub struct Context {
     pub login_internal: Option<String>,
     /// `uid:gid` of whoever a household's folders are. None in a company.
     pub files_user: Option<String>,
+    /// The folder of them this machine sees, by its name where they are.
+    pub files_there: Option<String>,
     /// Every public name, with a space between each two, and the port they
     /// are served on.
     pub names: String,
@@ -735,6 +761,7 @@ impl Manifest {
                 .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?))),
             entry_address: network.entry().to_string(),
             files_user: answers.home.as_ref().map(|h| h.files_user.clone()),
+            files_there: answers.home.as_ref().map(|h| h.folder_there().into()),
             names: self.names(answers).join(" "),
             https_port: answers.entry.https_port,
             urls,
@@ -1043,6 +1070,13 @@ impl Manifest {
                     e.push(at(format!(
                         "publishes {p}; the entry publishes its http and https ports"
                     )));
+                }
+            }
+            if let Some(out) = &c.from_outside {
+                if c.role != Some(Role::Gateway) || !c.ports.contains_key(&out.port) {
+                    e.push(at(
+                        "only the gateway is reached from outside, on one of its ports".into(),
+                    ));
                 }
             }
             if let Some(why) = &c.on_the_machines_network {
@@ -1507,6 +1541,10 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
                 .files_user
                 .clone()
                 .ok_or("{{files_user}}: only a home has one")?,
+            None if name == "files_there" => ctx
+                .files_there
+                .clone()
+                .ok_or("{{files_there}}: only a home has files")?,
             Some(("url", host)) => ctx
                 .urls
                 .get(host)

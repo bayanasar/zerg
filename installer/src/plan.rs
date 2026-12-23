@@ -367,7 +367,8 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut services = Vec::new();
     let mut directories = vec![answers.data_dir.clone(), answers.backup_dir.clone()];
-    directories.extend(answers.home.as_ref().map(|h| h.folder.clone()));
+    let folder = answers.home.as_ref().and_then(|h| h.folder_here());
+    directories.extend(folder.map(str::to_string));
     for s in wanted {
         let data = s
             .keeps_data()
@@ -656,10 +657,25 @@ impl Plan {
              It runs in Docker, apart from your other programs, and starts with the machine.\n",
             a.public_url("pub"),
             a.public_url("setup"),
-            home.folder,
+            match &home.elsewhere {
+                None => home.folder.clone(),
+                Some(_) => format!("{}, on the file server", home.folder),
+            },
             a.data_dir,
             a.backup_dir,
         );
+        s += match (a.files_seen(), &home.elsewhere) {
+            (true, _) => "Books take a program of their own, about 400 MB of memory.\n",
+            (false, _) => {
+                "There is no library for books: this machine sees no folder of the file server.\n"
+            }
+        };
+        if home.elsewhere.is_some() {
+            s += &format!(
+                "The file server reaches it by a port of this machine's, {} for UDP, which is open to\nyour network.\n",
+                crate::manifest::LINK_PORT
+            );
+        }
         let of = |blocking: bool| -> String {
             let all = self.findings.iter();
             all.filter(|f| (f.level == Level::Blocker) == blocking)

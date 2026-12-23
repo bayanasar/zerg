@@ -5,22 +5,22 @@
 //! program, put there over SSH with the pages of the release, which makes its
 //! folders and tries them, and is started again whenever that machine starts.
 //!
-//! One step is still to come: the program is let in by a ticket of the
-//! gateway's, which says where the gateway is. The gateway names the address
-//! it has among the containers, and that leads nowhere from another machine.
-//! So nothing here asks it for a ticket, `zerg install` does not ask about a
-//! file server, and the program waits there until it finds a ticket in
-//! `state/own/gateway.ticket`.
+//! It is let in by a ticket of the gateway's, as every program of the home
+//! is. The ticket says where the gateway is: at the address this machine has
+//! on the home's network, which the file server itself says, since it sees
+//! who signs in.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::answers::{absolute, ask_until, yes, PATH};
+use crate::answers::{ask_until, plain, Share};
 use crate::engine::Engine;
 use crate::facts::scrub;
 use crate::files;
@@ -28,6 +28,15 @@ use crate::process::{self, Failure, Group, Output};
 use crate::ssh::{self, Login, Session};
 
 const VERSION: u32 = 1;
+/// What is known of a home's file server, beside the answers.
+pub const FILE: &str = "file-server.yaml";
+/// The programs there that the gateway lets in: the one that is put there,
+/// and the two that setup has it start.
+const OWN: &str = "own";
+const PROGRAMS: [&str; 3] = [OWN, "depot", "drive"];
+/// How long the program may take from its ticket until it is in: it first
+/// puts the page of the release in its store.
+const LET_IN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 * 60 });
 /// What is run there; the last is the one part of it that a home on one
 /// machine has as well.
 const THERE: [&str; 2] = [
@@ -44,6 +53,7 @@ const ROOM: u64 = 300 * 1024;
 const ASK_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// Unpacking the pages on a slow disk, and a first look at each of them.
 const PUT_LIMIT: Duration = Duration::from_secs(30 * 60);
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
 /// How long a share may show an old list of what is in a folder: NFS keeps
 /// one for up to a minute.
 const SHOWN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 90 });
@@ -79,14 +89,6 @@ pub struct Agreed {
     pub share: Option<Share>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Share {
-    /// Where it is mounted here, and which folder it is there.
-    pub here: String,
-    pub there: String,
-}
-
 impl FileServer {
     /// One whose key was just confirmed, and nothing else.
     pub fn of(login: Login, host_key: String) -> FileServer {
@@ -96,6 +98,28 @@ impl FileServer {
             host_key,
             agreed: None,
         }
+    }
+
+    /// The one of the install in `dir`, if it has one.
+    pub fn read(dir: &Path) -> Result<Option<FileServer>, String> {
+        let path = dir.join(FILE);
+        let at = |e: String| format!("{}: {e}", path.display());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => FileServer::from_yaml(&text).map(Some).map_err(at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at(e.to_string())),
+        }
+    }
+
+    pub fn keep(&self, dir: &Path) -> Result<(), String> {
+        files::write(&dir.join(FILE), &self.to_yaml(), files::Mode::Private).map(|_| ())
+    }
+
+    /// What tells everything it is brought to from anything else.
+    pub fn as_of(&self, image: &str) -> String {
+        let all = format!("{image}\n{}\n{RUN}", self.to_yaml());
+        let digest = Sha256::digest(all.as_bytes());
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn from_yaml(text: &str) -> Result<FileServer, String> {
@@ -124,17 +148,6 @@ impl FileServer {
     }
 }
 
-/// A path that is written into a shell script, a unit of systemd's and a
-/// TOML file, and means itself in each.
-fn plain(s: &str) -> Result<String, &'static str> {
-    let path = absolute(s)?;
-    let plain = |c: char| c.is_alphanumeric() || "/._-+@".contains(c);
-    match path.chars().all(plain) {
-        true => Ok(path),
-        false => Err(PATH),
-    }
-}
-
 /// Runs a command of `there.sh` on the file server.
 pub trait There {
     fn run(&self, args: &[&str], input: &[u8], limit: Duration) -> Result<Output, String>;
@@ -145,6 +158,15 @@ impl There for Session {
         Session::run(self, &THERE.concat(), args, input, limit)
     }
 }
+
+/// A file server that was signed in to.
+pub struct Reached {
+    pub there: Box<dyn There>,
+    pub machine: Machine,
+}
+
+/// How it is signed in to.
+pub type Reach = dyn Fn(&FileServer) -> Result<Reached, String>;
 
 /// What a command said, by its words.
 type Said = BTreeMap<String, String>;
@@ -188,6 +210,8 @@ pub struct Machine {
     pub boot: Boot,
     /// Whether the account could become root if it was asked to.
     pub sudo: bool,
+    /// From which address it sees this machine sign in.
+    pub sees: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +249,8 @@ pub fn about(there: &dyn There) -> Result<Machine, String> {
             _ => Boot::Other,
         },
         sudo: word(&said, "sudo") == "yes",
+        // One of a single link leads nowhere without the link's name.
+        sees: word(&said, "sees").parse().ok(),
     })
 }
 
@@ -394,33 +420,6 @@ fn place(there: &dyn There, machine: &Machine, found: &Found) -> String {
     }
 }
 
-/// What will be so there, for a person to agree to.
-pub fn summary(server: &FileServer, machine: &Machine, a: &Agreed) -> String {
-    let who = match &a.user {
-        Some(user) => format!("{user}, and the program that starts it as root"),
-        None => server.login.account.clone(),
-    };
-    let start = match machine.boot {
-        Boot::Systemd => "by systemd, as zerg-files.service",
-        _ => "by an entry you make on the file server; it is shown at the end",
-    };
-    let mut s = format!(
-        "\nWhat it will do on {}:\n\n  \
-         Your files        {}\n  \
-         The program       {}\n  \
-         Works as          {who}\n  \
-         Starts            {start}\n",
-        server.login.address, a.folder, a.program,
-    );
-    if let Some(share) = &a.share {
-        s += &format!(
-            "  Looks whether     {} here is {} there\n",
-            share.here, share.there
-        );
-    }
-    s
-}
-
 /// The files of the program, as they are in pub's image: a tar of `bin` and
 /// `pages`, and what tells this release from another.
 pub struct Release {
@@ -544,6 +543,81 @@ pub fn put_up(
     Ok(())
 }
 
+/// Has the gateway let in what runs there. `known` says whether the programs
+/// were let in by this gateway before, and it was at the same address then:
+/// what they keep of any other is of no use.
+pub fn let_in(
+    there: &dyn There,
+    machine: &Machine,
+    a: &Agreed,
+    known: Known,
+    ticket: &dyn Fn(&str) -> Result<String, String>,
+    say: &dyn Fn(&str),
+) -> Result<(), String> {
+    let dir = a.program.as_str();
+    let systemd = match machine.boot {
+        Boot::Systemd => "yes",
+        _ => "no",
+    };
+    let stop = || ask(there, &["stop", dir, systemd], b"", ASK_LIMIT).map(|_| ());
+    if known == Known::Never {
+        // They are another home's, or this one's before it began again.
+        // Setup starts the depot and the drive anew.
+        stop()?;
+        ask(there, &["forget", dir], b"", ASK_LIMIT)?;
+    }
+    let said = ask(there, &["paired", dir], b"", ASK_LIMIT)?;
+    let mut given = false;
+    for name in PROGRAMS {
+        let needs = match word(&said, name) {
+            "in" => known == Known::Elsewhere,
+            _ => name == OWN,
+        };
+        if !needs {
+            continue;
+        }
+        if !given {
+            // It looks for a ticket when it starts.
+            stop()?;
+            given = true;
+        }
+        let ticket = ticket(name)?;
+        ask(there, &["ticket", dir, name], ticket.as_bytes(), ASK_LIMIT)?;
+    }
+    if !given && known != Known::Never {
+        return Ok(());
+    }
+    say("Waiting for the file server to find its way back here");
+    ask(there, &["start", dir, systemd], b"", ASK_LIMIT)?;
+    let start = Instant::now();
+    loop {
+        let said = ask(there, &["paired", dir], b"", ASK_LIMIT)?;
+        // It removes a ticket once it is in, and has kept the rest.
+        let waits = PROGRAMS.iter().any(|n| word(&said, n) == "waits");
+        if word(&said, OWN) == "in" && !waits {
+            return Ok(());
+        }
+        if start.elapsed() > LET_IN {
+            let last = there.run(&["said", dir, systemd], b"", ASK_LIMIT)?;
+            return Err(format!(
+                "the program on the file server did not reach the gateway here. The last it said:\n{}\nWhat to do: see that nothing between the two machines keeps them apart, as a firewall here that is closed to UDP, and run this again",
+                scrub(last.stdout.trim())
+            ));
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
+/// Whether the programs there were let in by the home's gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    /// Not that this install knows of.
+    Never,
+    /// Yes, but the gateway was at another address.
+    Elsewhere,
+    Yes,
+}
+
 /// The account that signs in, by the name the machine has for it.
 fn account(there: &dyn There) -> Result<String, String> {
     let said = ask(there, &["me"], b"", ASK_LIMIT)?;
@@ -562,6 +636,9 @@ fn settings(a: &Agreed) -> String {
          [depot]\n\
          store = \"{folder}/store\"\n\
          share = \"{folder}/delivered\"\n\
+         {user}\n\
+         [drive]\n\
+         roots = [\"{folder}\"]\n\
          {user}",
         a.program,
         folder = a.folder
@@ -703,11 +780,6 @@ pub fn ask_login(input: &mut impl BufRead, output: &mut impl Write) -> std::io::
         port,
         account,
     })
-}
-
-/// Whether the plan is agreed to.
-pub fn agreed(input: &mut impl BufRead, output: &mut impl Write) -> std::io::Result<bool> {
-    yes(input, output, "\nDo it")
 }
 
 #[cfg(all(test, unix))]

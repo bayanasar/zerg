@@ -93,15 +93,22 @@ impl Home {
     fn start(&self, script: &str) -> Running {
         let text = self.read(&format!("rendered/config/{script}"));
         assert!(!text.is_empty(), "{script}");
-        let moved = ["/data/", "/state/", "/dumps", "/kavita\n", "/pages/version"]
-            .iter()
-            .fold(text, |s, dir| s.replace(dir, &format!("@HERE@{dir}")))
-            // Not the part of a path that was moved already.
-            .replace("/data@HERE@", "/data")
-            .replace("/usr/local/bin/", "@HERE@/bin/")
-            .replace("/entrypoint.sh", "@HERE@/bin/entrypoint.sh")
-            .replace("/zerg/files.toml", "@HERE@/files.toml")
-            .replace("@HERE@", &self.0.to_string_lossy());
+        let moved = [
+            "/data/",
+            "/state/",
+            "/dumps",
+            "/from ",
+            "/kavita\n",
+            "/pages/version",
+        ]
+        .iter()
+        .fold(text, |s, dir| s.replace(dir, &format!("@HERE@{dir}")))
+        // Not the part of a path that was moved already.
+        .replace("/data@HERE@", "/data")
+        .replace("/usr/local/bin/", "@HERE@/bin/")
+        .replace("/entrypoint.sh", "@HERE@/bin/entrypoint.sh")
+        .replace("/zerg/files.toml", "@HERE@/files.toml")
+        .replace("@HERE@", &self.0.to_string_lossy());
         self.write("script", &moved);
         let path = std::env::var("PATH").unwrap();
         let child = Command::new("sh")
@@ -263,4 +270,11 @@ fn both_databases_are_copied_whole_or_the_backup_is_told() {
     h.write("dumps/ask", "");
     until("it answers", || !h.has("dumps/ask") && h.has("dumps/wrong"));
     assert!(!h.has("dumps/household.sqlite"));
+    // Where the service is not run, it has no directory: there is nothing to
+    // copy, and what was copied before is gone.
+    h.write("dumps/kavita.sqlite", "what was read");
+    fs::remove_dir_all(h.0.join("from")).unwrap();
+    h.write("dumps/ask", "");
+    until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
+    assert!(!h.has("dumps/wrong") && !h.has("dumps/kavita.sqlite"));
 }

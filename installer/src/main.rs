@@ -217,13 +217,6 @@ enum Cmd {
         #[command(flatten)]
         dir: Dir,
     },
-    /// Put the program beside a home's files on a file server of its own,
-    /// over SSH. It is not let into the home yet, so it is not shown.
-    #[command(hide = true)]
-    FileServer {
-        #[command(flatten)]
-        dir: Dir,
-    },
     /// Read the machine, change nothing; write the facts as JSON.
     Preflight {
         /// Write the facts here instead of to standard output.
@@ -312,7 +305,6 @@ fn run(cmd: Cmd) -> Result<u8, String> {
         Cmd::Passphrase { dir, secret } => commands::passphrase(&dir.path(), &secret.passphrase()),
         Cmd::AdminLink { dir } => commands::admin_link(&dir.path()),
         Cmd::Link { person, dir } => commands::link(&dir.path(), person),
-        Cmd::FileServer { dir } => commands::file_server(&dir.path()),
         Cmd::Preflight { out, egress } => {
             announce(&egress);
             let facts = probe::preflight(&egress);

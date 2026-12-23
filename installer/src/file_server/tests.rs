@@ -45,7 +45,18 @@ prepare) [ ! -e "$here/../full" ] || { echo "the disk is full" >&2; exit 1; } ;;
 publish) ;;
 mark) echo "a text" > "$2/.mark-1"; echo ".mark-1 a text" ;;
 unmark) rm "$2/$3" ;;
-*) mkdir -p "$here/state/own"; : > "$here/../runs"; exec sleep 60 ;;
+*)
+	mkdir -p "$here/state/own"
+	: > "$here/../runs"
+	# Pairs whatever has a ticket, unless the gateway is out of reach.
+	for t in "$here"/state/*/gateway.ticket; do
+		[ -s "$t" ] && [ ! -e "$here/../apart" ] || continue
+		cat "$t" >> "$here/../used"
+		mv "$t" "${t%.ticket}"
+	done
+	echo "no answer from the gateway"
+	exec sleep 60
+	;;
 esac
 "#;
 
@@ -63,6 +74,7 @@ const MACHINE: Machine = Machine {
     home: String::new(),
     boot: Boot::Other,
     sudo: false,
+    sees: None,
 };
 
 impl Server {
@@ -177,13 +189,76 @@ fn a_file_server_is_put_up_once() {
 fn it_waits_for_its_ticket_and_then_runs() {
     let s = Server::new("ticket");
     s.put_up("one").unwrap();
-    // It asks nobody for one: that is for the gateway's sake (see above).
     std::thread::sleep(Duration::from_secs(3));
     assert!(!s.at("runs").exists());
     let own = s.at("zerg-files/state/own");
     fs::create_dir_all(&own).unwrap();
     fs::write(own.join("gateway.ticket"), "a ticket").unwrap();
     s.wait_for("runs");
+}
+
+impl Server {
+    /// Has it let in, and says for which programs a ticket was asked.
+    fn let_in(&self, known: Known) -> Vec<String> {
+        let asked = RefCell::new(Vec::new());
+        let ticket = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            Ok(format!("for {name}"))
+        };
+        let_in(&Here, &MACHINE, &self.agreed, known, &ticket, &|_| {}).unwrap();
+        asked.into_inner()
+    }
+
+    fn state(&self, file: &str) -> std::path::PathBuf {
+        self.at("zerg-files/state").join(file)
+    }
+}
+
+#[test]
+fn each_program_there_is_let_in_when_it_has_to_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Server::new("let-in");
+    s.put_up("one").unwrap();
+    // Setup lets the depot and the drive in when an owner adds them.
+    assert_eq!(s.let_in(Known::Never), ["own"]);
+    assert!(s.run("is_up"));
+    let mode = fs::metadata(s.state("own/gateway")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600, "a ticket is a secret");
+    let pid = || fs::read_to_string(s.at("zerg-files/pid")).unwrap();
+    let before = pid();
+    assert!(s.let_in(Known::Yes).is_empty());
+    assert_eq!(pid(), before, "it is left alone");
+    // The gateway is at another address: whatever was let in is told.
+    fs::create_dir(s.state("depot")).unwrap();
+    fs::write(s.state("depot/gateway"), "the old address").unwrap();
+    fs::create_dir(s.state("drive")).unwrap();
+    assert_eq!(s.let_in(Known::Elsewhere), ["own", "depot"]);
+    assert_ne!(pid(), before);
+    let kept = fs::read_to_string(s.state("depot/gateway")).unwrap();
+    assert_eq!(kept, "for depot");
+    // A home that knows nothing of it does not go by what another kept.
+    assert_eq!(s.let_in(Known::Never), ["own"]);
+    assert!(!s.state("depot/gateway").exists());
+}
+
+#[test]
+fn a_ticket_goes_nowhere_but_to_its_program() {
+    let s = Server::new("ticket-link");
+    s.put_up("one").unwrap();
+    s.run("stop");
+    fs::create_dir_all(s.state("depot")).unwrap();
+    fs::write(s.at("mine"), "a file of mine").unwrap();
+    let give = |name: &str| ask(&Here, &["ticket", &s.agreed.program, name], b"t", ASK_LIMIT);
+    // Whoever the depot runs as may have put a link there.
+    std::os::unix::fs::symlink(s.at("mine"), s.state("depot/gateway.ticket")).unwrap();
+    give("depot").unwrap();
+    assert_eq!(fs::read_to_string(s.at("mine")).unwrap(), "a file of mine");
+    let ticket = fs::symlink_metadata(s.state("depot/gateway.ticket")).unwrap();
+    assert!(ticket.is_file());
+    // A program that was never started has no folder, and is given none.
+    assert!(give("drive").is_err());
+    let empty = ask(&Here, &["ticket", &s.agreed.program, "own"], b"", ASK_LIMIT);
+    assert!(empty.unwrap_err().contains("no ticket came"));
 }
 
 #[test]
@@ -208,25 +283,60 @@ fn a_run_that_was_stopped_halfway_is_finished() {
         "prepare",
         "start",
     ];
-    for step in steps {
-        let s = Server::new(&format!("cut-{step}"));
-        assert!(s.put_up_on(&Cut(step), "one").is_err(), "{step}");
-        s.put_up("one")
-            .unwrap_or_else(|e| panic!("after {step}: {e}"));
-        assert!(s.run("is_up"), "after {step}");
-        let settings = fs::read_to_string(s.at("zerg-files/files.toml")).unwrap();
-        assert!(settings.ends_with("delivered\"\n"), "after {step}");
-        // And another release later on: what runs then is that one, though
-        // what ran before went on in the meantime.
-        if step != "make" {
-            let pid = || fs::read_to_string(s.at("zerg-files/pid")).unwrap();
-            let before = pid();
-            let _ = s.put_up_on(&Cut(step), "two");
-            s.put_up("two")
-                .unwrap_or_else(|e| panic!("after {step}: {e}"));
-            assert_ne!(pid(), before, "after {step}");
+    // Each has a file server of its own, so none waits for another.
+    std::thread::scope(|all| {
+        for step in steps {
+            all.spawn(move || {
+                let s = Server::new(&format!("cut-{step}"));
+                assert!(s.put_up_on(&Cut(step), "one").is_err(), "{step}");
+                s.put_up("one")
+                    .unwrap_or_else(|e| panic!("after {step}: {e}"));
+                assert!(s.run("is_up"), "after {step}");
+                let settings = fs::read_to_string(s.at("zerg-files/files.toml")).unwrap();
+                assert!(settings.ends_with("pub\"]\n"), "after {step}");
+                // And another release later on: what runs then is that one, though
+                // what ran before went on in the meantime.
+                if step != "make" {
+                    let pid = || fs::read_to_string(s.at("zerg-files/pid")).unwrap();
+                    let before = pid();
+                    let _ = s.put_up_on(&Cut(step), "two");
+                    s.put_up("two")
+                        .unwrap_or_else(|e| panic!("after {step}: {e}"));
+                    assert_ne!(pid(), before, "after {step}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn letting_it_in_goes_on_from_wherever_it_was_stopped() {
+    struct Cut(&'static str);
+    impl There for Cut {
+        fn run(&self, args: &[&str], input: &[u8], limit: Duration) -> Result<Output, String> {
+            if args[0] != self.0 {
+                return Here.run(args, input, limit);
+            }
+            Err("the connection to the file server was lost".into())
         }
     }
+    std::thread::scope(|all| {
+        for step in ["stop", "forget", "ticket", "start"] {
+            all.spawn(move || {
+                let s = Server::new(&format!("let-in-{step}"));
+                s.put_up("one").unwrap();
+                let a = &s.agreed;
+                let known = Known::Never;
+                let ticket = |_: &str| Ok("a ticket".to_string());
+                let cut = let_in(&Cut(step), &MACHINE, a, known, &ticket, &|_| {});
+                assert!(cut.is_err(), "{step}");
+                // As the next run does it: what was put up is started first.
+                s.put_up("one").unwrap();
+                assert_eq!(s.let_in(known), ["own"], "after {step}");
+                assert!(s.run("is_up"), "after {step}");
+            });
+        }
+    });
 }
 
 #[test]
@@ -346,6 +456,10 @@ fn only_a_machine_that_can_run_it_is_taken() {
     assert_eq!(about_(&with("0")).unwrap().boot, Boot::Systemd);
     assert_eq!(about_(&with("1000")).unwrap().boot, Boot::Other);
     // And this machine says what it is.
+    let seen = |by: &str| about_(&format!("{}sees {by}\n", linux("x86_64"))).unwrap();
+    let address = seen("192.168.1.10").sees.unwrap();
+    assert_eq!(address.to_string(), "192.168.1.10");
+    assert_eq!(seen("fe80::1%eth0").sees, None);
     let me = Here.run(&["about"], b"", ASK_LIMIT).unwrap();
     assert!(me.stdout.contains("system Linux\n"), "{}", me.stdout);
 }
@@ -541,6 +655,7 @@ fn over_ssh_it_is_the_same() {
     let s = Server::new("ssh");
     let machine = about(&there).unwrap();
     assert!(!machine.processor.is_empty());
+    assert!(machine.sees.unwrap().is_loopback());
     s.put_up_on(&there, "one").unwrap();
     assert!(s.run("is_up"));
     // What it started goes on without the connection.

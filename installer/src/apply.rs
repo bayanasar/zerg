@@ -6,13 +6,15 @@
 //! again, and one with nothing to do changes nothing.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
 use crate::facts::scrub;
-use crate::home::{Home, Remembered};
+use crate::file_server::{self, FileServer, Known, Reached};
+use crate::home::{Home, Remembered, Settled};
 use crate::install::{self, Install, State};
 use crate::lair::Lair;
 use crate::manifest::Bundled;
@@ -38,6 +40,8 @@ pub struct Apply<'a> {
     pub state: State,
     /// Tells the person what is being done.
     pub say: &'a dyn Fn(&str),
+    /// Signs in to the home's file server.
+    pub reach: &'a file_server::Reach,
 }
 
 impl Apply<'_> {
@@ -123,6 +127,13 @@ impl Apply<'_> {
         remembered.network = Some(b.network);
         self.remember(&remembered)?;
         self.wait(&first)?;
+        let elsewhere = b.answers.home.as_ref().and_then(|h| h.elsewhere.as_ref());
+        match elsewhere {
+            Some(e) => self.file_server(home, e.address, &mut remembered)?,
+            // If they are put on one again, it is let in again.
+            None => remembered.file_server = None,
+        }
+        self.remember(&remembered)?;
         (self.say)("Setting up the household");
         self.start(&[&home.setup])?;
         let engine = self.engine;
@@ -130,6 +141,49 @@ impl Apply<'_> {
         home.add_services(engine, &mut remembered, &mut keep)?;
         let owner = b.answers.home.as_ref().and_then(|h| h.owner.as_ref());
         home.first_owner(engine, owner)
+    }
+
+    /// Has the file server run what the household's files need, and find the
+    /// gateway at `address`. Nobody signs in there if nothing is new.
+    fn file_server(
+        &self,
+        home: &Home,
+        address: IpAddr,
+        remembered: &mut Remembered,
+    ) -> Result<(), String> {
+        const ASK: &str = "`zerg install` asks about the file server";
+        let server = FileServer::read(self.install.dir())?;
+        let server = server.ok_or_else(|| format!("nothing is known of it here: {ASK}"))?;
+        let agreed = server.agreed.as_ref();
+        let agreed = agreed.ok_or_else(|| format!("nothing was agreed for it yet: {ASK}"))?;
+        let image = home.image.as_deref().unwrap_or_default();
+        let id = self.engine.image_id(image)?;
+        let id = id.ok_or_else(|| format!("{image} is not on this machine"))?;
+        let as_of = server.as_of(&id);
+        let before = remembered.file_server.as_ref();
+        if before.is_some_and(|b| b.address == address && b.as_of == as_of) {
+            return Ok(());
+        }
+        let known = match before {
+            None => Known::Never,
+            Some(b) if b.address != address => Known::Elsewhere,
+            Some(_) => Known::Yes,
+        };
+        (self.say)("Setting up the file server");
+        let Reached { there, machine } = (self.reach)(&server)?;
+        let held = format!("{id} {}", machine.processor);
+        let work = self.install.dir().join(".file-server");
+        let release =
+            || file_server::release(self.engine, image, machine.processor, held.clone(), &work);
+        file_server::put_up(&*there, &machine, agreed, &held, release, self.say)?;
+        let ticket = |_: &str| home.ticket(self.engine, &["back-end"], "the file server");
+        file_server::let_in(&*there, &machine, agreed, known, &ticket, self.say)?;
+        remembered.file_server = Some(Settled {
+            address,
+            as_of,
+            at_boot: file_server::at_boot(&machine, agreed),
+        });
+        Ok(())
     }
 
     fn remember(&mut self, home: &Remembered) -> Result<(), String> {
@@ -600,6 +654,7 @@ mod tests {
                 secrets,
                 state: install.state().unwrap(),
                 say: &|_| {},
+                reach: &|_| Err("there is no file server here".into()),
             };
             let done = apply.bring_up(&[]);
             if done.is_ok() {

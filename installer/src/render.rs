@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -432,7 +433,17 @@ impl Renderer<'_> {
     /// Where the household's own files are.
     fn folder(&self) -> &str {
         let home = self.a.home.as_ref();
-        &home.expect("checked: a home's answers").folder
+        home.and_then(|h| h.folder_here())
+            .expect("checked: only what the answers keep mounts it")
+    }
+
+    /// Where a program on the household's file server finds the gateway, and
+    /// the option it is told that with.
+    fn outside<'c>(&self, c: &'c Container) -> Option<(&'c str, SocketAddr)> {
+        let out = c.from_outside.as_ref()?;
+        let elsewhere = self.a.home.as_ref()?.elsewhere.as_ref()?;
+        let at = SocketAddr::new(elsewhere.address, c.ports[&out.port]);
+        Some((&out.option, at))
     }
 
     fn image(&self, c: &Container) -> Result<String, String> {
@@ -564,7 +575,8 @@ impl Renderer<'_> {
             internal.ipv4_address = Some(self.network.home_gateway().to_string());
         }
         let mut networks = BTreeMap::from([(INTERNAL, internal)]);
-        if c.egress || !c.publish.is_empty() {
+        let outside = self.outside(c);
+        if c.egress || !c.publish.is_empty() || outside.is_some() {
             networks.insert(EDGE, Attachment::default());
         }
         let network_mode = c.on_the_machines_network.as_ref().map(|_| "host");
@@ -620,7 +632,16 @@ impl Renderer<'_> {
                 };
                 format!("{}:{host}:{}", bind_address(&a.entry.bind), c.ports[p])
             })
+            .chain(outside.iter().map(|(_, at)| {
+                let port = at.port();
+                format!("{}:{port}:{port}/udp", bind_address(&a.entry.bind))
+            }))
             .collect();
+        let mut command: Option<Vec<String>> = fill(&c.command)?;
+        if let Some((option, at)) = outside {
+            let more = [option.to_string(), at.to_string()];
+            command.get_or_insert_default().extend(more);
+        }
 
         let config = self.config(c)?;
         let labels = (!config.is_empty()).then(|| (CONFIG_LABEL, config_hash(&config)));
@@ -632,7 +653,7 @@ impl Renderer<'_> {
             },
             user: c.user.as_ref().map(|u| expand(u, &ctx)).transpose()?,
             entrypoint: fill(&c.entrypoint)?,
-            command: fill(&c.command)?,
+            command,
             environment: c
                 .env
                 .iter()
@@ -701,7 +722,8 @@ impl Renderer<'_> {
             script += &format!("\nmkdir -p {p}\nchown {owner} {p}");
         }
         let mut volumes = vec![Volume::Short(format!("{}:/zerg-data", self.a.data_dir))];
-        if let (true, Some(home)) = (beside, &self.a.home) {
+        let here = self.a.home.as_ref().filter(|h| h.elsewhere.is_none());
+        if let (true, Some(home)) = (beside, here) {
             let (dir, name) = home.folder.rsplit_once('/').expect("an absolute path");
             let dir = if dir.is_empty() { "/" } else { dir };
             volumes.push(Volume::Short(format!("{dir}:/zerg-folder")));
@@ -1695,6 +1717,69 @@ mod tests {
         let line = r"folder '/mnt/it'\''s/pub' '/zerg-folder/pub' 1234:1235";
         assert!(script.contains(line), "{script}");
         assert!(services[PREPARE]["volumes"][1] == "/mnt/it's:/zerg-folder");
+    }
+
+    #[test]
+    fn a_home_whose_files_are_elsewhere_is_reached_from_there_alone() {
+        let far = |share: bool| {
+            let mut a = crate::fake::home_answers();
+            a.home.as_mut().unwrap().elsewhere = Some(crate::answers::Elsewhere {
+                address: "192.168.1.10".parse().unwrap(),
+                share: share.then(|| crate::answers::Share {
+                    here: "/mnt/nas".into(),
+                    there: "/volume1/family".into(),
+                }),
+            });
+            a
+        };
+        let words = |v: &serde_norway::Value| serde_norway::to_string(v).unwrap();
+        for share in [true, false] {
+            let a = far(share);
+            let all = services(&Manifest::home(), &a);
+            // What changes the files does not run here.
+            assert!(all.get("files").is_none());
+            assert_eq!(all.get("kavita").is_some(), share);
+            assert_eq!(all.get("library").is_some(), share);
+            for (name, svc) in &all {
+                let ports = svc.get("ports").map(words).unwrap_or_default();
+                match name.as_str().unwrap() {
+                    "caddy" => {}
+                    "gateway" => assert_eq!(ports, "- 0.0.0.0:4455:4455/udp\n"),
+                    other => assert_eq!(ports, "", "{other}"),
+                }
+            }
+            let gateway = &all["gateway"];
+            assert!(words(&gateway["command"]).ends_with("- --address\n- 192.168.1.10:4455\n"));
+            assert!(gateway["networks"].get(EDGE).is_some());
+            // What copies the library's database has none of it to copy.
+            let dump = words(&all["kavita-dump"]["volumes"]);
+            assert_eq!(dump.contains("/from:ro"), share, "{dump}");
+            // Nobody makes a folder here for what is there.
+            assert!(!words(&all[PREPARE]).contains("/srv/pub"));
+        }
+        let m = Manifest::home();
+        let books = render(&m, &far(true), Subnet::DEFAULT).unwrap();
+        let toml = &books.files["config/library/library.toml"];
+        assert!(toml.contains("share = \"/volume1/family\""), "{toml}");
+        let kavita = words(&services(&m, &far(true))["kavita"]["volumes"]);
+        assert!(kavita.contains("source: /mnt/nas"), "{kavita}");
+        // At home nothing but the entry is published, and nobody is told an
+        // address.
+        let here = services(&m, &crate::fake::home_answers());
+        assert!(here["gateway"].get("ports").is_none());
+        assert!(!words(&here["gateway"]).contains("--address"));
+        assert!(here["gateway"]["networks"].get(EDGE).is_none());
+    }
+
+    #[test]
+    fn the_port_a_file_server_is_told_is_the_one_the_gateway_has() {
+        let m = Manifest::home();
+        let gateway = m.with_role(Role::Gateway).unwrap().1;
+        let port = gateway.from_outside.as_ref().unwrap().port.as_str();
+        assert_eq!(gateway.ports[port], crate::manifest::LINK_PORT);
+        let at = gateway.command.as_ref().unwrap();
+        let at = at.iter().skip_while(|w| *w != "--port").nth(1).unwrap();
+        assert_eq!(*at, crate::manifest::LINK_PORT.to_string());
     }
 
     #[test]

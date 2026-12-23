@@ -4,9 +4,11 @@
 //! terminal. How it is done is in the other modules; here is the order, and
 //! the words.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, IsTerminal};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,11 +19,11 @@ use crate::blueprint::Blueprint;
 use crate::browser::Browser;
 use crate::engine::{Docker, Engine};
 use crate::facts::Facts;
-use crate::file_server::{self, FileServer};
+use crate::file_server::{self, FileServer, Machine, Reached};
 use crate::files::{self, Mode};
 use crate::home::{self, Home};
 use crate::install::{self, Install, State, Which};
-use crate::manifest::{Manifest, Role};
+use crate::manifest::Manifest;
 use crate::plan;
 use crate::probe;
 use crate::release;
@@ -59,18 +61,26 @@ struct Outside {
     engine: Box<EngineOf>,
     web: Box<WebOf>,
     say: Box<dyn Fn(&str)>,
+    /// Signs in to the home's file server.
+    reach: Box<file_server::Reach>,
     /// Whether what is said is seen by a person there, and kept nowhere.
     seen: bool,
 }
 
 impl Outside {
     /// The one there is, for the install in `dir`.
-    fn real(dir: &Path) -> Outside {
-        let dir = dir.to_path_buf();
+    /// Nobody signs in again to a file server that was `reached` already.
+    fn real(dir: &Path, reached: Option<Reached>) -> Outside {
+        let (dir, beside) = (dir.to_path_buf(), dir.to_path_buf());
+        let reached = RefCell::new(reached);
         Outside {
             engine: Box::new(move |project| Box::new(Docker::new(&dir, project))),
             web: Box::new(|ca| Ok(Box::new(Browser::new(ca)?))),
             say: Box::new(say),
+            reach: Box::new(move |server| match reached.take() {
+                Some(r) => Ok(r),
+                None => sign_in(server, &beside),
+            }),
             seen: io::stderr().is_terminal(),
         }
     }
@@ -275,9 +285,18 @@ pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<
         before,
     )
     .map_err(|e| format!("setup: {e}"))?;
+    let mut reached = None;
     if let Some(home) = &mut answers.home {
-        home.files_user = files::whose(Path::new(&home.folder));
+        if home.elsewhere.is_some() {
+            unix_only()?;
+            files::make_dir(dir)?;
+            reached = Some(ask_about_the_files(dir, home)?);
+        }
+        if let Some(folder) = home.folder_here() {
+            home.files_user = files::whose(Path::new(folder));
+        }
     }
+    answers.check()?;
     if let Some(endpoint) = answers.model_provider.endpoint() {
         crate::announce(&[endpoint.to_string()]);
         facts
@@ -328,7 +347,7 @@ pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<
     )
     .map_err(|e| format!("setup: {e}"))?;
     match now {
-        true => apply_as(dir, passphrase, answers.home.is_some()),
+        true => apply_as(dir, passphrase, answers.home.is_some(), reached),
         false => {
             say(match answers.home {
                 Some(_) => "Nothing is installed yet: `zerg install` goes on from here.",
@@ -350,14 +369,20 @@ fn look_up_names(facts: &mut Facts, answers: &Answers, manifest: &Manifest) {
 // ---------------------------------------------------------------- apply
 
 pub fn apply(dir: &Path, passphrase: &Passphrase) -> Result<u8, String> {
-    apply_as(dir, passphrase, false)
+    apply_as(dir, passphrase, false, None)
 }
 
-/// The same, where what there is to know before may have been `shown`.
-fn apply_as(dir: &Path, passphrase: &Passphrase, shown: bool) -> Result<u8, String> {
+/// The same, where what there is to know before may have been `shown`, and
+/// the file server may have been `reached`.
+fn apply_as(
+    dir: &Path,
+    passphrase: &Passphrase,
+    shown: bool,
+    reached: Option<Reached>,
+) -> Result<u8, String> {
     let install = open(dir)?;
     let answers = install.answers()?;
-    let outside = Outside::real(install.dir());
+    let outside = Outside::real(install.dir(), reached);
     let engine = Docker::new(install.dir(), &answers.project);
 
     // The machine is looked at before anything on it is changed.
@@ -380,6 +405,13 @@ fn apply_as(dir: &Path, passphrase: &Passphrase, shown: bool) -> Result<u8, Stri
         return Ok(BLOCKED);
     }
     outside.only_one(&install, &answers)?;
+    if let Some(e) = answers.home.as_ref().and_then(|h| h.elsewhere.as_ref()) {
+        let server = FileServer::read(install.dir())?;
+        let now = server.and_then(|s| probe::address_towards(&s.login.address));
+        if let Some(now) = now.filter(|now| *now != e.address) {
+            say(&moved(e.address, now));
+        }
+    }
 
     let mut state = install.state()?;
     let passphrase = match state.opens(&answers.backup_dir) {
@@ -474,6 +506,7 @@ impl Outside {
             secrets,
             state,
             say,
+            reach: &*self.reach,
         };
         let mut link = apply.bring_up(&[])?;
 
@@ -635,6 +668,12 @@ impl Outside {
                 indented(&verify::records(blueprint))
             ));
         }
+        let server = install.state()?.home.and_then(|h| h.file_server);
+        if let Some(how) = server.and_then(|s| s.at_boot) {
+            say(&format!(
+                "\nIf you have not done it yet, one thing is yours to do, so that your files are\nthere again when the file server was switched off. {how}"
+            ));
+        }
         let owners = home.owners(engine)?;
         let Some((owner, false)) = owners
             .first()
@@ -716,50 +755,18 @@ impl Outside {
     }
 }
 
-/// What is known of a home's file server.
-const FILE_SERVER: &str = "file-server.yaml";
+/// What is said where this machine has another address than the file server
+/// was told. It may be right all the same, as behind a router of its own.
+fn moved(told: IpAddr, now: IpAddr) -> String {
+    format!(
+        "The file server looks for your home at {told}, and this machine's address is {now} now.\n\
+         If your files are not there, run `zerg install` again: it is told the new one. To\n\
+         keep the address from changing, have your router always give this machine the same."
+    )
+}
 
-/// `zerg file-server`: puts the program beside the files on a machine of
-/// their own, all but its pairing (see [`file_server`]).
-pub fn file_server(dir: &Path) -> Result<u8, String> {
-    let install = open(dir)?;
-    let answers = install.answers()?;
-    if answers.home.is_none() {
-        return Err("only a home can have its files on a file server".into());
-    }
-    let manifest = release::manifest(answers.tier)?;
-    let (_, pub_) = manifest
-        .with_role(Role::Gateway)
-        .expect("checked: a home has a gateway");
-    let engine = Docker::new(install.dir(), &answers.project);
-    let image = manifest.image(pub_, &answers).unwrap_or_default();
-    let id = engine
-        .image_id(&image)?
-        .ok_or_else(|| format!("{image} is not on this machine: `zerg apply` gets it first"))?;
-
-    let (mut input, mut output) = (io::stdin().lock(), io::stderr());
-    let asking = |e: io::Error| format!("file-server: {e}");
-    let path = install.dir().join(FILE_SERVER);
-    let at = |e: String| format!("{}: {e}", path.display());
-    let mut server = match fs::read_to_string(&path) {
-        Ok(text) => FileServer::from_yaml(&text).map_err(at)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let login = file_server::ask_login(&mut input, &mut output).map_err(asking)?;
-            let host_key = login.offered_key()?;
-            let shown = ssh::fingerprint(&host_key)?;
-            let kind = host_key.split(' ').next().unwrap_or_default();
-            if !file_server::confirm_key(&mut input, &mut output, &login, kind, &shown)
-                .map_err(asking)?
-            {
-                return Err("nothing was sent to it, and no password was asked for".into());
-            }
-            FileServer::of(login, host_key)
-        }
-        Err(e) => return Err(at(e.to_string())),
-    };
-    let keep = |s: &FileServer| files::write(&path, &s.to_yaml(), Mode::Private).map(|_| ());
-    keep(&server)?;
-
+/// Signs in to a home's file server, as root there if the account may.
+fn sign_in(server: &FileServer, dir: &Path) -> Result<Reached, String> {
     let login = &server.login;
     say(&format!(
         "\nSigning in as {} at {}. If that takes a password, `ssh` asks for it now, and\nit is kept nowhere.",
@@ -767,8 +774,8 @@ pub fn file_server(dir: &Path) -> Result<u8, String> {
     ));
     let mut there = Session::open(login, &server.host_key).map_err(|refused| match refused {
         Refused::OtherKey(e) => format!(
-            "{e}.\nIf you set the file server up anew, remove {} and run this again",
-            path.display()
+            "{e}.\nIf you set the file server up anew, remove {} and run `zerg install` again",
+            dir.join(file_server::FILE).display()
         ),
         Refused::Not(e) => e,
     })?;
@@ -779,7 +786,12 @@ pub fn file_server(dir: &Path) -> Result<u8, String> {
             login.account
         );
         if there.as_root(|| password(&question))? {
-            machine = file_server::about(&there)?;
+            // Root is not told from where it was signed in to.
+            let sees = machine.sees;
+            machine = Machine {
+                sees,
+                ..file_server::about(&there)?
+            };
         }
     }
     if !machine.root {
@@ -788,29 +800,60 @@ pub fn file_server(dir: &Path) -> Result<u8, String> {
             login.account
         ));
     }
-    let agreed = file_server::agree(&mut input, &mut output, &there, &server, &machine)?;
-    say(&file_server::summary(&server, &machine, &agreed));
-    if !file_server::agreed(&mut input, &mut output).map_err(asking)? {
-        say("Nothing was changed there.");
-        return Ok(0);
-    }
-    server.agreed = Some(agreed);
-    keep(&server)?;
-    let agreed = server.agreed.as_ref().expect("just now");
+    Ok(Reached {
+        there: Box::new(there),
+        machine,
+    })
+}
 
-    let held = format!("{id} {}", machine.processor);
-    let work = install.dir().join(".file-server");
-    let release = || file_server::release(&engine, &image, machine.processor, held.clone(), &work);
-    file_server::put_up(&there, &machine, agreed, &held, release, &say)?;
-    say(&format!(
-        "\nThe program is on {}, and its folders work.",
-        server.login.address
-    ));
-    if let Some(how) = file_server::at_boot(&machine, agreed) {
-        say(&format!("\nOne thing is yours to do. {how}"));
-    }
-    say("\nIt is not part of your home yet: this version of the gateway cannot be reached\nfrom another machine, so it was given no ticket, and waits for one.");
-    Ok(0)
+/// Asks about the file server, and signs in to it. What a person agreed to
+/// is kept in `dir`, and said in `home`.
+fn ask_about_the_files(dir: &Path, home: &mut answers::Home) -> Result<Reached, String> {
+    let (mut input, mut output) = (io::stdin().lock(), io::stderr());
+    let asking = |e: io::Error| format!("setup: {e}");
+    let mut server = match FileServer::read(dir)? {
+        Some(server) => server,
+        None => {
+            let login = file_server::ask_login(&mut input, &mut output).map_err(asking)?;
+            let host_key = login.offered_key()?;
+            let shown = ssh::fingerprint(&host_key)?;
+            let kind = host_key.split(' ').next().unwrap_or_default();
+            if !file_server::confirm_key(&mut input, &mut output, &login, kind, &shown)
+                .map_err(asking)?
+            {
+                return Err("nothing was sent to it, and no password was asked for".into());
+            }
+            let server = FileServer::of(login, host_key);
+            server.keep(dir)?;
+            server
+        }
+    };
+    let reached = sign_in(&server, dir)?;
+    let agreed = file_server::agree(
+        &mut input,
+        &mut output,
+        &*reached.there,
+        &server,
+        &reached.machine,
+    )?;
+    home.folder = agreed.folder.clone();
+    home.elsewhere = Some(answers::Elsewhere {
+        address: match reached.machine.sees {
+            Some(address) => address,
+            None => answers::ask_until(
+                &mut input,
+                &mut output,
+                "This machine's address on your network, as the file server reaches it",
+                "",
+                |s| s.parse().map_err(|_| "an address, like 192.168.1.10"),
+            )
+            .map_err(asking)?,
+        },
+        share: agreed.share.clone(),
+    });
+    server.agreed = Some(agreed);
+    server.keep(dir)?;
+    Ok(reached)
 }
 
 /// Asks for a password that may not be needed: none if nothing is typed.
@@ -848,7 +891,7 @@ pub fn link(dir: &Path, person: Option<String>) -> Result<u8, String> {
             ));
         }
     };
-    let outside = Outside::real(i.install.dir());
+    let outside = Outside::real(i.install.dir(), None);
     outside.let_the_owner_in(&i.install, home, &i.engine, &person)?;
     Ok(0)
 }
@@ -977,7 +1020,7 @@ pub fn verify(dir: &Path, skip_names: bool) -> Result<u8, String> {
 
 pub fn rollback(dir: &Path) -> Result<u8, String> {
     let install = open(dir)?;
-    Outside::real(install.dir()).rollback(&install)?;
+    Outside::real(install.dir(), None).rollback(&install)?;
     Ok(0)
 }
 
@@ -1131,10 +1174,10 @@ pub fn restore(args: RestoreArgs, passphrase: &Passphrase) -> Result<u8, String>
 mod tests {
     use super::*;
     use crate::engine::Seen;
-    use crate::fake::{answers, blueprint, home_answers, page, Entry, Fake};
+    use crate::fake::{answers, blueprint, home_answers, output, page, Entry, Fake};
     use crate::files::Scratch;
     use crate::network::Subnet;
-    use std::cell::RefCell;
+    use crate::process::Output;
     use std::rc::Rc;
 
     const PHRASE: &str = "correct horse battery";
@@ -1148,6 +1191,50 @@ mod tests {
         others: Rc<Fake>,
         said: Rc<RefCell<String>>,
         seen: bool,
+        nas: Rc<RefCell<Nas>>,
+    }
+
+    /// A file server, as far as it is asked anything here.
+    #[derive(Default)]
+    struct Nas {
+        /// How often it was signed in to, and what it was asked to do.
+        signed_in: u32,
+        asked: Vec<String>,
+        held: String,
+        up: bool,
+        paired: BTreeSet<String>,
+    }
+
+    impl file_server::There for Rc<RefCell<Nas>> {
+        fn run(&self, args: &[&str], _: &[u8], _: Duration) -> Result<Output, String> {
+            let mut nas = self.borrow_mut();
+            nas.asked.push(args[0].into());
+            let said = match args {
+                ["me"] => "name ana\n".into(),
+                ["stand", _] => format!("held {}\n", nas.held),
+                ["up", ..] if nas.up => "up yes\n".into(),
+                ["paired", _] => nas.paired.iter().map(|n| format!("{n} in\n")).collect(),
+                ["put", _, held] => {
+                    nas.held = held.to_string();
+                    nas.up = false;
+                    String::new()
+                }
+                ["start", ..] | ["stop", ..] => {
+                    nas.up = args[0] == "start";
+                    String::new()
+                }
+                ["forget", _] => {
+                    nas.paired.clear();
+                    String::new()
+                }
+                ["ticket", _, name] => {
+                    nas.paired.insert(name.to_string());
+                    String::new()
+                }
+                _ => String::new(),
+            };
+            Ok(output(0, &said, ""))
+        }
     }
 
     impl Machine {
@@ -1168,6 +1255,7 @@ mod tests {
                 others: Rc::new(Fake::new(&b)),
                 said: Rc::default(),
                 seen: true,
+                nas: Rc::default(),
             }
         }
 
@@ -1175,6 +1263,7 @@ mod tests {
             let (engine, others, said) =
                 (self.engine.clone(), self.others.clone(), self.said.clone());
             let entry = (blueprint(&self.answers), self.engine.clone());
+            let nas = self.nas.clone();
             Outside {
                 engine: Box::new(move |project| {
                     Box::new(match project {
@@ -1184,6 +1273,20 @@ mod tests {
                 }),
                 web: Box::new(move |_| Ok(Box::new(Entry::new(&entry.0, entry.1.clone())))),
                 say: Box::new(move |text| *said.borrow_mut() += &format!("{text}\n")),
+                reach: Box::new(move |_| {
+                    nas.borrow_mut().signed_in += 1;
+                    Ok(Reached {
+                        there: Box::new(nas.clone()),
+                        machine: file_server::Machine {
+                            processor: "armv7",
+                            root: false,
+                            home: "/home/ana".into(),
+                            boot: file_server::Boot::Synology,
+                            sudo: false,
+                            sees: None,
+                        },
+                    })
+                }),
                 seen: self.seen,
             }
         }
@@ -1557,6 +1660,58 @@ mod tests {
         let log = m.engine.log();
         let changes = |l: &String| !l.starts_with("up ") && l != "task prepare";
         assert!(!log.iter().any(changes), "{log:#?}");
+    }
+
+    #[test]
+    fn a_home_with_a_file_server_signs_in_there_only_when_something_is_new() {
+        let mut a = home_answers();
+        let home = a.home.as_mut().unwrap();
+        home.folder = "/volume1/pub".into();
+        home.elsewhere = Some(answers::Elsewhere {
+            address: "192.168.1.10".parse().unwrap(),
+            share: None,
+        });
+        let mut m = Machine::with("home-nas", a);
+        // Nobody agreed to anything there yet.
+        let e = m.apply(Some("a long passphrase")).unwrap_err();
+        assert!(e.contains("`zerg install` asks"), "{e}");
+        let login = ssh::Login {
+            address: "nas.local".into(),
+            port: 22,
+            account: "ana".into(),
+        };
+        let mut server = FileServer::of(login, "ssh-ed25519 AAAA".into());
+        server.agreed = Some(file_server::Agreed {
+            folder: "/volume1/pub".into(),
+            user: None,
+            program: "/home/ana/zerg-files".into(),
+            share: None,
+        });
+        server.keep(&m.dir).unwrap();
+        m.apply(Some("a long passphrase")).unwrap();
+        assert!(m.said().contains("Task Scheduler"));
+        let signed_in = |m: &Machine| m.nas.borrow().signed_in;
+        let tickets = |m: &Machine| {
+            let asked = std::mem::take(&mut m.nas.borrow_mut().asked);
+            asked.iter().filter(|a| *a == "ticket").count()
+        };
+        assert_eq!((signed_in(&m), tickets(&m)), (1, 1));
+        let state = m.install().state().unwrap().home.unwrap();
+        assert_eq!(state.added, ["pub", "chat"]);
+        assert!(state.file_server.is_some());
+        m.apply(None).unwrap();
+        assert_eq!(signed_in(&m), 1, "nothing is new");
+        // Setup had it start the depot since. Its gateway moves.
+        m.nas.borrow_mut().paired.insert("depot".into());
+        let home = m.answers.home.as_mut().unwrap();
+        home.elsewhere.as_mut().unwrap().address = "192.168.1.11".parse().unwrap();
+        m.apply(None).unwrap();
+        assert_eq!((signed_in(&m), tickets(&m)), (2, 2));
+        // Another folder there: what runs is let in already.
+        server.agreed.as_mut().unwrap().folder = "/volume2/pub".into();
+        server.keep(&m.dir).unwrap();
+        m.apply(None).unwrap();
+        assert_eq!((signed_in(&m), tickets(&m)), (3, 0));
     }
 
     #[test]

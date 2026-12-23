@@ -7,7 +7,7 @@
 //! starts no service.
 
 use std::collections::BTreeMap;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::time::Duration;
 
@@ -271,6 +271,20 @@ pub fn reachable(target: &str) -> bool {
     addrs
         .into_iter()
         .any(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).is_ok())
+}
+
+/// The address this machine has towards `host`: that of the interface its
+/// packets would leave by. None is sent.
+pub fn address_towards(host: &str) -> Option<IpAddr> {
+    // Any port: a UDP socket that is connected has only looked up the way.
+    let to = (host, 9).to_socket_addrs().ok()?.next()?;
+    let any = match to {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(any).ok()?;
+    socket.connect(to).ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 /// Runs a command that only reports, with no input and a time limit, and

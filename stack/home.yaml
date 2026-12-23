@@ -9,6 +9,8 @@
 # Placeholders that only this tier has:
 #   {{wss:NAME}}     the public URL of route NAME, for a WebSocket
 #   {{files_user}}   `uid:gid` of whoever the household's folders are
+#   {{files_there}}  the folder that is mounted as `folder`, by the name it has
+#                    where the drive runs
 #   {{names}}        every public name, with a space between each two
 #   {{https_port}}   the port of the machine they are served on
 #   {{styles}}       in a page's policy: see `Site` in installer/src/manifest.rs
@@ -28,6 +30,11 @@
 #
 # Each program runs as a user of its own, who is nobody on the machine, but
 # for the one beside the household's files, which is whoever those are.
+#
+# The files may be on another machine, a file server that is too old or too
+# small for containers. What is beside them then runs there: `zerg` puts it
+# there over SSH. The gateway is reached from there, by one port of this
+# machine's, and the library reads the books over a share, if there is one.
 
 version: 1
 tier: home
@@ -177,7 +184,8 @@ services:
         licence: MIT OR Apache-2.0
         memory: 512m
         user: "10001:10001"
-        ports: { relay: 3340 }
+        ports: { relay: 3340, link: 4455 }
+        from_outside: { port: link, option: --address }
         entrypoint: [kuri-link-gateway]
         # Its own way to the relay is the one inside, because it believes
         # public certificates alone, and those of a home may be its own.
@@ -314,6 +322,7 @@ services:
   # and sees nothing else of the machine.
   - name: files
     component: kuri-pub-files
+    when: files_here
     # It came with the release.
     not_backed_up: [beside/program]
     containers:
@@ -383,6 +392,7 @@ services:
   # internet. Only the bridge asks it anything: that says who may read what.
   - name: library
     component: Kavita, kuri-pub-library
+    when: files_seen
     # What either makes again, and what a dump holds.
     not_backed_up:
       - kavita/backups
@@ -441,7 +451,7 @@ services:
             [disk]
             kavita = "/files"
             mount = "/files"
-            share = "/files"
+            share = "{{files_there}}"
           start.sh: |
             set -eu
             trap 'exit 0' TERM INT
@@ -677,6 +687,9 @@ services:
             cd /dumps
             trap 'exit 0' TERM INT
             all() {
+              # A service that this home does not run has none: its directory
+              # is not mounted at all then.
+              [ -d /from ] || return 0
               for from in $FROM; do
                 name=${from##*/}
                 name=${name%.*}
@@ -719,3 +732,4 @@ services:
         health:
           test: [test, -w, /dumps]
         depends_on: [kavita]
+        does_without: [library]

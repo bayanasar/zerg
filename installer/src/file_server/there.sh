@@ -52,6 +52,8 @@ about) # What this machine is, and who this account is on it.
 	echo "machine $(uname -m)"
 	echo "uid $(id -u)"
 	echo "home $(cd -P ~ 2> /dev/null && pwd -P)"
+	# From where it was signed in to. With sudo this is not known any more.
+	[ -z "${SSH_CONNECTION:-}" ] || echo "sees ${SSH_CONNECTION%% *}"
 	! command -v sudo > /dev/null || echo "sudo yes"
 	command -v tar > /dev/null || no "it has no tar, which the program is unpacked with"
 	# A NAS's own system puts its /etc back when it starts or is updated,
@@ -182,6 +184,51 @@ mark) # DIR FOLDER: leaves a mark, and says its name and its text.
 unmark) # DIR FOLDER NAME
 	ours "$1"
 	"$1/bin/kuri-pub-files" unmark "$2" "$3"
+	;;
+
+paired) # DIR: which of the programs the gateway has let in: `in`, or
+	# `waits` while there still is a ticket.
+	ours "$1"
+	for name in own depot drive; do
+		if [ -e "$1/state/$name/gateway.ticket" ]; then
+			echo "$name waits"
+		elif [ -s "$1/state/$name/gateway" ]; then
+			echo "$name in"
+		fi
+	done
+	;;
+
+forget) # DIR: that any gateway has let them in.
+	ours "$1"
+	for name in own depot drive; do
+		rm -f "$1/state/$name/gateway" "$1/state/$name/gateway.ticket"
+	done
+	;;
+
+ticket) # DIR NAME: a ticket for one of them, on standard input.
+	ours "$1"
+	at=$1/state/$2
+	umask 077
+	if [ "$2" = own ]; then
+		mkdir -p "$at"
+	fi
+	[ -d "$at" ] && [ ! -L "$at" ] || no "$at is not there"
+	# Beside the program, where only it and root write: the folder it goes to
+	# is another user's, who could have a link there.
+	cat > "$1/.ticket"
+	[ -s "$1/.ticket" ] || no "no ticket came"
+	chown -h "$(ls -ldn "$at" | awk '{ print $3 ":" $4 }')" "$1/.ticket"
+	[ ! -d "$at/gateway.ticket" ] || no "$at/gateway.ticket is a folder"
+	mv -f "$1/.ticket" "$at/gateway.ticket"
+	;;
+
+said) # DIR SYSTEMD: the last the program said.
+	ours "$1"
+	if [ "$2" = yes ]; then
+		journalctl -u zerg-files.service -n 12 -o cat --no-pager
+	else
+		tail -n 12 "$1/log"
+	fi
 	;;
 
 unit) # DIR: its start by systemd, whose unit is on standard input.
