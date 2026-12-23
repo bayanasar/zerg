@@ -449,10 +449,10 @@ impl Renderer<'_> {
     /// its files, and what the jobs do whose work it starts from.
     fn config(&self, c: &Container) -> Result<BTreeMap<String, String>, String> {
         let mut parts = self.config_files(c)?;
-        for d in &c.depends_on {
-            if let Some((_, job)) = self.m.container(d).filter(|(_, x)| x.kind == Kind::Job) {
+        for job in self.m.waits_for(c, self.a) {
+            if job.kind == Kind::Job {
                 parts.insert(
-                    format!("job {d}"),
+                    format!("job {}", job.name),
                     format!("{}\n{:?}", self.image(job)?, job.command),
                 );
             }
@@ -520,26 +520,29 @@ impl Renderer<'_> {
         if c.egress || !c.publish.is_empty() {
             networks.insert(EDGE, Attachment::default());
         }
+        let network_mode = c.on_the_machines_network.as_ref().map(|_| "host");
+        if network_mode.is_some() {
+            networks.clear();
+        }
 
-        let mut depends_on: BTreeMap<String, Dependency> = c
-            .depends_on
-            .iter()
+        let mut depends_on: BTreeMap<String, Dependency> = self
+            .m
+            .waits_for(c, a)
             .map(|d| {
-                let service = |(_, x): (&Service, &Container)| x.kind == Kind::Service;
-                let condition = match self.m.container(d).is_some_and(service) {
-                    true => HEALTHY,
-                    false => DONE,
+                let condition = match d.kind {
+                    Kind::Service => HEALTHY,
+                    Kind::Job | Kind::Task => DONE,
                 };
-                (d.clone(), condition)
+                (d.name.clone(), condition)
             })
             .collect();
         if c.mounts.iter().any(|mt| mt.owner.is_some()) {
             depends_on.insert(PREPARE.into(), DONE);
         }
 
-        let volumes = c
-            .mounts
-            .iter()
+        let volumes = self
+            .m
+            .mounts(c, a)
             .map(|mt| {
                 let (source, ro) = match (&mt.data, &mt.file, mt.root) {
                     (Some(_), _, _) => (self.data_path(s, mt).expect("data"), mt.read_only),
@@ -590,7 +593,7 @@ impl Renderer<'_> {
             ports,
             volumes,
             tmpfs: c.tmpfs.clone(),
-            network_mode: None,
+            network_mode,
             networks,
             depends_on,
             healthcheck: c.health.as_ref().map(|h| Healthcheck {

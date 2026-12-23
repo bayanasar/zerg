@@ -185,6 +185,10 @@ pub struct Container {
     /// Whether it may reach outside the machine.
     #[serde(default)]
     pub egress: bool,
+    /// Set for what is on the machine's own network and not on the
+    /// internal one, and why. It has no ports of its own there.
+    #[serde(default)]
+    pub on_the_machines_network: Option<String>,
     /// Certificates for the entry.
     #[serde(default)]
     pub tls: Option<Tls>,
@@ -223,6 +227,10 @@ pub struct Container {
     pub stop: Option<Stop>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Services it runs without where the answers leave them out: it then
+    /// has none of their data, and does not wait for them.
+    #[serde(default)]
+    pub does_without: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -579,6 +587,10 @@ pub struct Context {
     /// one.
     pub issuer: Option<String>,
     pub login_internal: Option<String>,
+    /// Every public name, with a space between each two, and the port they
+    /// are served on.
+    pub names: String,
+    pub https_port: u16,
     pub entry_address: String,
 }
 
@@ -665,8 +677,53 @@ impl Manifest {
                 .zip(route)
                 .and_then(|(c, r)| Some(format!("http://{}:{}", c.name, c.ports.get(&r.port)?))),
             entry_address: network.entry().to_string(),
+            names: self.names(answers).join(" "),
+            https_port: answers.entry.https_port,
             urls,
         }
+    }
+
+    /// Every public name of what the answers keep: the start page's, and
+    /// each service's.
+    pub fn names(&self, answers: &Answers) -> Vec<String> {
+        let mut hosts: Vec<&str> = self.wanted(answers).flat_map(|(_, c)| c.hosts()).collect();
+        hosts.sort_unstable();
+        std::iter::once(answers.portal_domain.clone())
+            .chain(hosts.into_iter().map(|h| answers.name_of(h)))
+            .collect()
+    }
+
+    /// Whether `c` is given what is in another service, or waits for it,
+    /// with these answers.
+    fn has(&self, c: &Container, other: &Service, answers: &Answers) -> bool {
+        other.wanted(answers) || !c.does_without.contains(&other.name)
+    }
+
+    /// What it waits for before it starts, of what the answers keep.
+    pub fn waits_for<'a>(
+        &'a self,
+        c: &'a Container,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = &'a Container> {
+        c.depends_on
+            .iter()
+            .filter_map(|d| self.container(d))
+            .filter(|(s, _)| self.has(c, s, answers))
+            .map(|(_, d)| d)
+    }
+
+    /// What is mounted in it, but for the data of what the answers leave
+    /// out.
+    pub fn mounts<'a>(
+        &'a self,
+        c: &'a Container,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = &'a Mount> {
+        c.mounts.iter().filter(|m| {
+            let other = m.service.as_ref();
+            let other = other.and_then(|o| self.services.iter().find(|s| s.name == *o));
+            other.is_none_or(|o| self.has(c, o, answers))
+        })
     }
 
     /// Where the entry's certificates come from, if not from a public
@@ -805,6 +862,7 @@ impl Manifest {
             Some(_) => {}
         }
 
+        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
         let mut used = BTreeSet::new();
         let mut hosts = BTreeSet::new();
         let mut clients = BTreeSet::new();
@@ -879,11 +937,20 @@ impl Manifest {
             }
 
             // Dependencies.
+            for other in &c.does_without {
+                let known = self.services.iter().find(|x| &x.name == other);
+                if !known.is_some_and(|o| s.may_outlive(o)) {
+                    e.push(at(format!(
+                        "does without {other}, which is not a service the answers may leave out"
+                    )));
+                }
+            }
+            let outlives = |o: &Service| s.may_outlive(o) && !c.does_without.contains(&o.name);
             for d in &c.depends_on {
                 match containers.get(d.as_str()) {
                     None => e.push(at(format!("depends on {d}, which is not a container"))),
                     Some(_) if d == &c.name => e.push(at("depends on itself".into())),
-                    Some(ds) if s.may_outlive(ds) => e.push(at(format!(
+                    Some(ds) if outlives(ds) => e.push(at(format!(
                         "depends on {d}, in {}, which the answers may leave out",
                         ds.name
                     ))),
@@ -907,6 +974,18 @@ impl Manifest {
                     e.push(at(format!(
                         "publishes {p}; the entry publishes its http and https ports"
                     )));
+                }
+            }
+            if let Some(why) = &c.on_the_machines_network {
+                let apart = c.role.is_none()
+                    && c.ports.is_empty()
+                    && c.route.is_none()
+                    && c.depends_on.is_empty();
+                if why.trim().is_empty() || !apart {
+                    e.push(at(
+                        "what is on the machine's network says why, and nothing here reaches it"
+                            .into(),
+                    ));
                 }
             }
             if let Some(tls) = &c.tls {
@@ -969,7 +1048,7 @@ impl Manifest {
                         None => e.push(at(format!(
                             "mounts data of {other}, which is not a service"
                         ))),
-                        Some(o) if s.may_outlive(o) => e.push(at(format!(
+                        Some(o) if outlives(o) => e.push(at(format!(
                             "mounts data of {other}, which the answers may leave out"
                         ))),
                         Some(_) => {}
@@ -1171,7 +1250,6 @@ impl Manifest {
         }
 
         // Placeholders, filled as for the default answers.
-        let ctx = self.context(&Answers::default(), Subnet::DEFAULT);
         for (_, c) in self.containers() {
             for text in c.templated() {
                 if let Err(why) = expand(text, &ctx) {
@@ -1332,6 +1410,8 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
             None if name == "issuer" => of_login(&ctx.issuer)?,
             None if name == "login_internal" => of_login(&ctx.login_internal)?,
             None if name == "entry_address" => ctx.entry_address.clone(),
+            None if name == "names" => ctx.names.clone(),
+            None if name == "https_port" => ctx.https_port.to_string(),
             Some(("url", host)) => ctx
                 .urls
                 .get(host)
@@ -2013,6 +2093,47 @@ mod tests {
             let e = with("/own/now", &policy).unwrap_err();
             assert!(e.contains(why), "{policy}: {e}");
         }
+    }
+
+    #[test]
+    fn a_service_says_what_it_can_do_without() {
+        let at = "        health: { test: [caddy, version] }\n";
+        let optional = crate::fake::SMALL.replacen(
+            "    component: a page\n",
+            "    component: a page\n    when: office\n",
+            1,
+        );
+        let with =
+            |new: &str| Manifest::from_yaml(&optional.replacen(at, &format!("{at}{new}"), 1));
+        let e = with("        depends_on: [page]\n").unwrap_err();
+        assert!(e.contains("the answers may leave out"), "{e}");
+        let e = with("        does_without: [backup]\n").unwrap_err();
+        assert!(e.contains("not a service the answers may leave out"), "{e}");
+        let m = with("        depends_on: [page]\n        does_without: [page]\n").unwrap();
+        let (_, caddy) = m.container("caddy").unwrap();
+        for office in [true, false] {
+            let a = Answers {
+                office,
+                ..Answers::default()
+            };
+            assert_eq!(m.waits_for(caddy, &a).count(), usize::from(office));
+        }
+    }
+
+    #[test]
+    fn what_is_on_the_machines_network_says_why_and_is_reached_by_nothing() {
+        let at = "        health: { test: [page, up] }\n";
+        let on = |why: &str| format!("{at}        on_the_machines_network: {why}\n");
+        let e = small_with(at, &on("it asks who is near")).unwrap_err();
+        assert!(e.contains("nothing here reaches it"), "{e}");
+        let alone = crate::fake::SMALL.replacen(
+            "  - name: backup\n",
+            "  - name: near\n    component: near\n    containers:\n      - name: near\n        image: registry.example/near\n        tag: \"1\"\n        licence: MIT\n        health: { test: [near] }\n        memory: 64m\n        on_the_machines_network: WHY\n  - name: backup\n",
+            1,
+        );
+        Manifest::from_yaml(&alone.replace("WHY", "it asks who is near")).unwrap();
+        let e = Manifest::from_yaml(&alone.replace("WHY", "\" \"")).unwrap_err();
+        assert!(e.contains("says why"), "{e}");
     }
 
     #[test]
