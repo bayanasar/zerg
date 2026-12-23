@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use serde_json::{json, Value};
 
-use crate::answers::{Answers, FirstAdmin};
+use crate::answers::{Answers, FirstAdmin, Owner, Tier};
 use crate::blueprint::Blueprint;
 use crate::engine::{Engine, Seen};
 use crate::manifest::Manifest;
@@ -38,7 +38,11 @@ pub fn answers() -> Answers {
 }
 
 pub fn blueprint(a: &Answers) -> Blueprint {
-    Blueprint::new(&Manifest::base(), a, Subnet::DEFAULT).unwrap()
+    let manifest = match a.tier {
+        Tier::Base => Manifest::base(),
+        Tier::Home => Manifest::home(),
+    };
+    Blueprint::new(&manifest, a, Subnet::DEFAULT).unwrap()
 }
 
 /// A tier with no login: an entry, a page behind it, and the backup.
@@ -105,6 +109,17 @@ services:
 pub fn small() -> Blueprint {
     let m = Manifest::from_yaml(SMALL).unwrap();
     Blueprint::new(&m, &Answers::default(), Subnet::DEFAULT).unwrap()
+}
+
+/// Answers of a home, whose owner is Ana.
+pub fn home_answers() -> Answers {
+    let mut a = Answers::of(Tier::Home);
+    a.home.as_mut().unwrap().owner = Some(Owner {
+        name: "ana".into(),
+        called: "Ana".into(),
+    });
+    a.images = BTreeMap::from([("gateway".into(), "registry.example/pub:1".into())]);
+    a
 }
 
 #[derive(Default)]

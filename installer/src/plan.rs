@@ -978,4 +978,19 @@ pub(crate) mod tests {
         assert!(p.changes.license);
         assert!(!p.to_yaml().contains("secret-licence"));
     }
+
+    fn plan_a_home(facts: &Facts, a: &Answers) -> Plan {
+        super::plan(facts, a, &Manifest::home()).unwrap()
+    }
+
+    #[test]
+    fn a_home_runs_on_a_small_machine() {
+        let mut f = linux();
+        f.memory.total_bytes = 4 * GIB / 16 * 15;
+        f.cpu.logical = 2;
+        let a = crate::fake::home_answers();
+        let p = plan_a_home(&f, &a);
+        assert!(p.ready, "{:?}", p.findings);
+        assert!(p.changes.directories.contains(&"/srv/pub".to_string()));
+    }
 }

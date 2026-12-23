@@ -27,6 +27,15 @@ which the others speak to over the network.
 | metrics | Grafana OSS | `docker.io/grafana/grafana` | AGPL-3.0 (some packages Apache-2.0) |
 | backup | restic | `docker.io/restic/restic` | BSD-2-Clause |
 
+A home (`stack/home.yaml`) runs Caddy, step-ca and restic as above, and one
+image built here (`images/pub/`), with:
+
+| Service | Component | From | Licence |
+|---|---|---|---|
+| home, household, files, page | Kuri Link's gateway, kuri-dot, kuri-pub, the Kuri app | `github.com/kuriyen` | MIT or Apache-2.0 |
+| backup | SQLite's shell | Alpine Linux's `sqlite` | public domain (`blessing`) |
+| all of these | Alpine Linux's base | `docker.io/library/alpine` | several, BusyBox's GPL-2.0 among them |
+
 What each asks when its image is passed on:
 
 - **Apache-2.0, MIT, BSD, PostgreSQL**: keep the licence and copyright
@@ -35,8 +44,8 @@ What each asks when its image is passed on:
   not used to name anything of ours. oauth2-proxy's LICENSE file holds the
   MIT licence text without a copyright line; credit goes to the
   oauth2-proxy authors.
-- **AGPL-3.0 (ONLYOFFICE Docs, Grafana), GPL-2.0 (MariaDB), GPL-3.0
-  (LinuxServer.io's scripts in the BookStack image)**: every release that
+- **AGPL-3.0 (ONLYOFFICE Docs, Grafana), GPL-2.0 (MariaDB, BusyBox),
+  GPL-3.0 (LinuxServer.io's scripts in the BookStack image)**: every release that
   carries these images also carries, or says where to get, the matching
   source of the exact versions it ships. Offline bundles carry the source
   archives themselves. Neither ONLYOFFICE's nor Grafana's licence grants
@@ -58,5 +67,6 @@ What each asks when its image is passed on:
 
 It is built from Rust libraries, named at their exact versions in
 `Cargo.lock`. Each is under a permissive licence, or offers one: MIT,
-Apache-2.0, ISC, BSD-3-Clause or Unicode-3.0. Passing the built program on
+Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, or CDLA-Permissive-2.0 for the
+list of public certificate authorities. Passing the built program on
 asks that their licence texts and copyright notices go with it.

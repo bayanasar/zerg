@@ -1,0 +1,593 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# The home tier: what a household's pub runs, on one machine, which has the
+# household's files as well. It is in the same format as the base tier's
+# manifest (base.yaml says what each word means), and has no login: whoever
+# may use a home was let in by its owner, one device at a time, with a link
+# or a code to scan.
+#
+# Placeholders that only this tier has:
+#   {{wss:NAME}}     the public URL of route NAME, for a WebSocket
+#   {{files_user}}   `uid:gid` of whoever the household's folders are
+#   {{names}}        every public name, with a space between each two
+#   {{https_port}}   the port of the machine they are served on
+#   {{styles}}       in a page's policy: see `Site` in installer/src/manifest.rs
+#
+# A container with `pairs` is let in by the gateway with a ticket, which
+# `zerg apply` asks the gateway for, leaves where the container looks, and
+# writes nowhere else. The programs keep where the gateway is, so it has an
+# address of its own on the internal network.
+#
+# Other programs of pub, such as the library, the drive and the assistant,
+# are added by an owner later, on the setup page. A name is kept for the
+# page that shows a change before it is made, `preview`, and nothing is
+# served there yet: a server in its place would show anyone what was meant
+# for one person.
+#
+# Each program runs as a user of its own, who is nobody on the machine, but
+# for the one beside the household's files, which is whoever those are.
+
+version: 1
+tier: home
+machine:
+  memory: { least: 2, good: 4 }
+  processors: { least: 2, good: 2 }
+  disk: { least: 10, good: 50 }
+helper: caddy
+
+secrets:
+  - { name: step-ca-password, format: alnum, length: 32 }
+  - { name: restic-password, format: alnum, length: 32 }
+
+services:
+  # ----------------------------------------------------------------- entry
+  - name: entry
+    component: Caddy
+    # Certificates are asked for again.
+    not_backed_up: [caddy]
+    containers:
+      - name: caddy
+        role: entry
+        image: docker.io/library/caddy
+        tag: "2.11.9"
+        digest: null
+        licence: Apache-2.0
+        memory: 512m
+        # As step-ca, whose public certificate no one else may read.
+        user: "1000:1000"
+        env:
+          XDG_CONFIG_HOME: /data/config
+        ports: { http: 80, https: 443 }
+        publish: [http, https]
+        # Of the install's own authority in a home reached from inside, and
+        # of a public one otherwise.
+        tls:
+          acme_ca: https://step-ca:9000/acme/acme/directory
+          acme_ca_root: /ca-certs/root_ca.crt
+        sites:
+          # The page for every day is a version in pub, and what is served
+          # here is the one its channel names. The page cannot say what it
+          # is allowed: its policy is sent beside it, whatever it holds.
+          - host: pub
+            files: /pages/stable
+            page:
+              title: Home
+              about: For every day, for everyone who was let in.
+            policy: &policy >-
+              default-src 'none'; script-src 'self' 'wasm-unsafe-eval';
+              style-src 'self'{{styles}};
+              img-src 'self' https://staticdelivery.nexusmods.com;
+              connect-src 'self' {{url:relay}} {{wss:relay}}
+              https://api.nexusmods.com https://staticdelivery.nexusmods.com;
+              base-uri 'self'; form-action 'none'; frame-ancestors 'none'
+            says:
+              /.kuri/app.json:
+                json: '{"kind":"app","name":"kuri-pub","channel":"stable","setup":"{{url:setup}}","elsewhere":{}}'
+              /.kuri/serving.json:
+                file: /pages/stable.json
+          # The setup page came with the release, and no channel moves it:
+          # nothing that is changed at home can change who has the say.
+          - host: setup
+            files: /setup-page/now
+            page:
+              title: Setup
+              about: For the owners. Who is in the household, and what each may use.
+            policy: *policy
+        mounts:
+          - { file: Caddyfile, at: /etc/caddy/Caddyfile }
+          - { file: index.html, at: /srv/index.html }
+          - { data: caddy, at: /data, owner: "1000:1000" }
+          - { data: ca/certs, service: certificates, at: /ca-certs, read_only: true }
+          - { data: www, service: page, at: /pages, read_only: true }
+          - { data: page, service: home, at: /setup-page, read_only: true }
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:2019/config/"]
+        depends_on: [step-ca, setup-page]
+        does_without: [certificates]
+
+  # ---------------------------------------------------------- certificates
+  # Without a name of its own on the internet, a home has an authority of
+  # its own for certificates, which each device is told to trust once.
+  - name: certificates
+    component: step-ca
+    when: own_certificates
+    # Its record of the certificates it gave starts anew. Its keys are in the
+    # backup: the root is what every device was told to trust.
+    not_backed_up: [ca/db]
+    containers:
+      - name: step-ca
+        image: docker.io/smallstep/step-ca
+        tag: "0.31.0"
+        digest: null
+        licence: Apache-2.0
+        memory: 512m
+        ports: { acme: 9000 }
+        # The image makes the authority when it first starts, and prints its
+        # password then. That part runs by itself, and not into the log.
+        entrypoint: [bash, -c]
+        command:
+          - |
+            bash /entrypoint.sh true > /dev/null || exit
+            exec step-ca --password-file "$PWDPATH" "$CONFIGPATH"
+        env:
+          DOCKER_STEPCA_INIT_NAME: Zerg
+          DOCKER_STEPCA_INIT_DNS_NAMES: step-ca,localhost
+          DOCKER_STEPCA_INIT_ACME: "true"
+        secret_env:
+          DOCKER_STEPCA_INIT_PASSWORD: step-ca-password
+        mounts:
+          - { data: ca, at: /home/step, owner: "1000:1000" }
+        health:
+          test: [sh, -c, "step ca health --ca-url https://localhost:9000 --root /home/step/certs/root_ca.crt | grep -q '^ok'"]
+
+  # ----------------------------------------------------------------- names
+  # Names that end in .local are looked up by asking everyone on the home's
+  # network, and whoever has one answers. This answers for the home's.
+  - name: names
+    component: zerg-names
+    when: local_names
+    containers:
+      - name: names
+        image_of: gateway
+        licence: BSD-3-Clause
+        memory: 64m
+        user: "10004:10004"
+        on_the_machines_network: >-
+          Names are asked for on the home's own network, which a container's
+          network is not a part of.
+        env:
+          NAMES: "{{names}}"
+          PORT: "{{https_port}}"
+        entrypoint: [zerg-names]
+        health:
+          test: [zerg-names, check]
+
+  # ------------------------------------------------------------------ home
+  - name: home
+    component: Kuri Link, kuri-pub-setup
+    # It came with the release.
+    not_backed_up: [page]
+    containers:
+      # Everything goes through it: it knows every device, and what each may
+      # use. The relay is for browsers, which cannot reach it otherwise.
+      - name: gateway
+        role: gateway
+        licence: MIT OR Apache-2.0
+        memory: 512m
+        user: "10001:10001"
+        ports: { relay: 3340 }
+        entrypoint: [kuri-link-gateway]
+        # Its own way to the relay is the one inside, because it believes
+        # public certificates alone, and those of a home may be its own.
+        command:
+          - --dir
+          - /state/gateway
+          - --port
+          - "4455"
+          - --bind
+          - 0.0.0.0
+          - --serve-relay
+          - 0.0.0.0:3340
+          - --relay
+          - http://127.0.0.1:3340
+          - --relay
+          - "{{url:relay}}"
+        route:
+          host: relay
+          port: relay
+          login: own
+          why: >-
+            The relay carries only devices that were let in, each from the
+            page it lives in, and cannot read what it carries.
+        mounts:
+          - { data: gateway, at: /state, owner: "10001:10001" }
+        health:
+          test: [kuri-link-gateway, --dir, /state/gateway, status]
+
+      # Who is in the household. It asks the gateway through a socket in the
+      # gateway's directory, which only the gateway's own user can open.
+      - name: setup
+        role: home_setup
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 256m
+        user: "10001:10001"
+        files:
+          setup.toml: |
+            state = "/state/setup"
+            gateway = "/gateway/gateway"
+            files = ["pub"]
+
+            [pages]
+            setup = ["{{url:setup}}"]
+            page = ["{{url:pub}}"]
+        entrypoint: [kuri-pub-setup, /zerg/setup.toml]
+        mounts:
+          - { file: setup.toml, at: /zerg/setup.toml }
+          - { data: setup, at: /state, owner: "10001:10001" }
+          - { data: gateway, at: /gateway, read_only: true }
+        health:
+          test: [kuri-pub-setup, /zerg/setup.toml, household]
+        depends_on: [gateway, dot]
+
+      # Puts the setup page of this release where the entry serves it.
+      - name: setup-page
+        kind: job
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 128m
+        user: "10001:10001"
+        entrypoint: [sh, -euc]
+        command:
+          - |
+            cd /page
+            new=$(sha256sum /pages/setup/index.html /pages/setup/main.dart.wasm /pages/setup/main.dart.js 2> /dev/null | sha256sum | cut -c1-16)
+            if [ "$(readlink now || true)" != "$new" ]; then
+              rm -rf "$new" "$new.part"
+              cp -r /pages/setup "$new.part"
+              mv "$new.part" "$new"
+              ln -sfn "$new" next
+              mv -T next now
+            fi
+            for old in *; do
+              case $old in now | "$new") ;; *) rm -rf "$old" ;; esac
+            done
+        mounts:
+          - { data: page, at: /page, owner: "10001:10001" }
+
+  # ------------------------------------------------------------- household
+  # The household's log, and chat between the people in it.
+  - name: household
+    component: kuri-dot
+    # Copies of a database that is written to may not be whole. The dumps
+    # are, and it starts from them where it has none.
+    not_backed_up:
+      - dot/state/household.sqlite
+      - dot/state/household.sqlite-wal
+      - dot/state/household.sqlite-shm
+      - dot/state/chat.sqlite
+      - dot/state/chat.sqlite-wal
+      - dot/state/chat.sqlite-shm
+    containers:
+      - name: dot
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 512m
+        user: "10002:10002"
+        files:
+          start.sh: |
+            set -eu
+            umask 077
+            mkdir -p /data/state
+            for name in household chat; do
+              dump=/dumps/$name.sqlite
+              if [ ! -e "/data/state/$name.sqlite" ] && [ -e "$dump" ]; then
+                # What a run that was cut off left would keep its own mode.
+                rm -f "/data/state/$name.part"
+                cp "$dump" "/data/state/$name.part"
+                mv "/data/state/$name.part" "/data/state/$name.sqlite"
+              fi
+            done
+            trap 'exit 0' TERM INT
+            until [ -s /data/state/gateway ] || [ -s /data/state/gateway.ticket ]; do
+              sleep 1 & wait $!
+            done
+            exec kuri-dot /data/state
+        entrypoint: [sh, /zerg/start.sh]
+        mounts:
+          - { file: start.sh, at: /zerg/start.sh }
+          - { data: dot, at: /data, owner: "10002:10002" }
+          - { data: dumps/household, service: backup, at: /dumps, read_only: true }
+        pairs:
+          - as: [back-end]
+            ticket: /data/state/gateway.ticket
+            kept: /data/state/gateway
+        health:
+          test: [test, -s, /data/state/gateway]
+        depends_on: [gateway]
+
+  # ----------------------------------------------------------------- files
+  # What runs beside the household's files. It has the folder the owner chose,
+  # and sees nothing else of the machine.
+  - name: files
+    component: kuri-pub-files
+    containers:
+      - name: files
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 1g
+        user: "{{files_user}}"
+        files:
+          files.toml: |
+            state = "/data/state"
+
+            [depot]
+            store = "/files/store"
+            share = "/files/delivered"
+          start.sh: |
+            set -eu
+            kuri-pub-files prepare /zerg/files.toml
+            # The page of this release. The channel is pointed to it only if
+            # it points to none yet: after that, an owner moves it.
+            kuri-pub-files publish /zerg/files.toml app kuri-pub "$(cat /pages/version)" \
+              /pages/source /pages/app stable
+            trap 'exit 0' TERM INT
+            until [ -s /data/state/own/gateway ] || [ -s /data/state/own/gateway.ticket ]; do
+              sleep 1 & wait $!
+            done
+            exec kuri-pub-files /zerg/files.toml
+        entrypoint: [sh, /zerg/start.sh]
+        mounts:
+          - { file: files.toml, at: /zerg/files.toml }
+          - { file: start.sh, at: /zerg/start.sh }
+          - { data: beside, at: /data, owner: "{{files_user}}" }
+          - { root: folder, at: /files }
+        pairs:
+          - as: [back-end]
+            ticket: /data/state/own/gateway.ticket
+            kept: /data/state/own/gateway
+          # Setup lets the depot in when it is added. It is let in again
+          # here where the gateway is not where it was.
+          - as: [back-end]
+            ticket: /data/state/depot/gateway.ticket
+            kept: /data/state/depot/gateway
+            by_setup: true
+        health:
+          test: [test, -s, /data/state/own/gateway]
+        depends_on: [gateway]
+
+  # ------------------------------------------------------------------ page
+  # Keeps what the entry serves at the version pub's channel names.
+  - name: page
+    component: kuri-pub-follow
+    # It is fetched from pub again.
+    not_backed_up: [www]
+    containers:
+      - name: follower
+        image_of: gateway
+        licence: MIT OR Apache-2.0
+        memory: 256m
+        user: "10003:10003"
+        files:
+          follow.toml: |
+            state = "/state/own"
+            kind = "app"
+            name = "kuri-pub"
+
+            # An owner may have the page changed at home.
+            [[follow]]
+            channel = "stable"
+            root = "/www/stable"
+            changes = true
+          start.sh: |
+            set -eu
+            trap 'exit 0' TERM INT
+            until [ -s /state/own/home ] || [ -s /state/own/home.ticket ]; do
+              sleep 1 & wait $!
+            done
+            exec kuri-pub-follow /zerg/follow.toml
+        entrypoint: [sh, /zerg/start.sh]
+        mounts:
+          - { file: follow.toml, at: /zerg/follow.toml }
+          - { file: start.sh, at: /zerg/start.sh }
+          - { data: state, at: /state, owner: "10003:10003" }
+          - { data: www, at: /www, owner: "10003:10003" }
+        pairs:
+          # It reads the page's versions, and nothing else.
+          - as:
+              - service
+              - follower
+              - --app
+              - pub/on_channel
+              - --app
+              - pub/channels
+              - --app
+              - pub/versions
+              - --app
+              - pub/manifest
+              - --app
+              - pub/get
+            ticket: /state/own/home.ticket
+            kept: /state/own/home
+        health:
+          test: [test, -s, /state/own/home]
+        depends_on: [gateway]
+
+  # ---------------------------------------------------------------- backup
+  # Every day, what every service keeps, and the install's own directory
+  # with its secrets. restic encrypts it. The install's key opens it, and so
+  # does the recovery passphrase chosen at the first install, which is kept
+  # nowhere on this machine: with it alone, `zerg restore` makes the install
+  # again on another. The household's own files are not in it.
+  - name: backup
+    component: restic
+    # Dumps are; what says whether this install has a backup is not.
+    not_backed_up: [state]
+    containers:
+      - name: restic
+        role: backup
+        image: docker.io/restic/restic
+        tag: "0.20.0"
+        digest: null
+        licence: BSD-2-Clause
+        memory: 1g
+        entrypoint: [sh, /zerg/backup.sh]
+        command: [daily]
+        env:
+          RESTIC_REPOSITORY: /backup/restic
+        secret_env:
+          RESTIC_PASSWORD: restic-password
+        files:
+          # The base tier's, but for what is dumped.
+          backup.sh: |
+            # daily        a backup whenever the last is a day old; never ends
+            # now          a backup now
+            # now locked   the same, for a caller that holds the install's lock
+            # new locked   the same, where no backup is yet or any more
+            # health       whether the backups are as they should be
+            set -eu
+            umask 077
+            state=/state
+            databases="household"
+            gone="the backups are gone from the backup directory: connect its disk and run 'zerg backup', or if it is lost for good, begin again with 'zerg backup --new'"
+            wrong() { echo "$*" >&2; echo "$*" > "$state/wrong"; exit 1; }
+            # Whether the last backup is at least so many seconds old.
+            old() { [ ! -e "$state/last" ] || [ $(($(date +%s) - $(cat "$state/last"))) -ge "$1" ]; }
+
+            # The repository, made the first time. Where one was and none is
+            # now, its disk is missing: a new one in its place would fill
+            # this machine's own disk, and hold no older backup.
+            repository() {
+              if [ -e /backup/restic/config ]; then
+                restic cat config > /dev/null 2> "$state/why" ||
+                  wrong "the backups in the backup directory do not open with this install's key; if they are another install's, choose another directory: $(tail -n 1 "$state/why")"
+              elif [ -e "$state/made" ]; then
+                wrong "$gone"
+              else
+                restic init > /dev/null 2> "$state/why" ||
+                  wrong "no backup can be kept in the backup directory: $(tail -n 1 "$state/why")"
+              fi
+              touch "$state/made"
+            }
+
+            # Every database, written out by a container beside it.
+            dump() {
+              for d in $databases; do
+                rm -f "/dumps/$d/done" "/dumps/$d/wrong"
+                touch "/dumps/$d/ask" || wrong "nothing dumps the databases of $d"
+              done
+              for d in $databases; do
+                waited=0
+                while [ -e "/dumps/$d/ask" ] || [ ! -e "/dumps/$d/done" ]; do
+                  [ ! -e "/dumps/$d/wrong" ] || wrong "the databases of $d could not be dumped"
+                  # What takes long is the dump; it is begun at once.
+                  [ ! -e "/dumps/$d/ask" ] || [ "$waited" -lt 60 ] || wrong "nothing dumps the databases of $d"
+                  waited=$((waited + 1))
+                  sleep 1
+                done
+              done
+            }
+
+            backup() {
+              repository
+              # Whatever holds a lock was cut short: the install's own lock
+              # lets one backup run at a time.
+              restic unlock --remove-all > /dev/null 2>&1 || true
+              dump
+              status=0
+              restic backup --quiet --host zerg --exclude-file /zerg/not-backed-up /data /install \
+                > /dev/null 2> "$state/why" || status=$?
+              # The dumps are in it now, and nowhere else in the clear.
+              rm -f /dumps/*/*.sqlite
+              case $status in
+                0) ;;
+                # Some file changed or went while it was read.
+                3) echo "some files could not be read: $(head -n 1 "$state/why")" >&2 ;;
+                *) wrong "the backup failed: $(tail -n 1 "$state/why")" ;;
+              esac
+              restic forget --quiet --host zerg --group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune \
+                > /dev/null 2> "$state/why" ||
+                wrong "old backups could not be removed: $(tail -n 1 "$state/why")"
+              date +%s > "$state/last"
+              rm -f "$state/wrong"
+              echo "backed up"
+            }
+
+            # The install's lock keeps its secrets from changing halfway
+            # through.
+            lock() {
+              exec 9< /install/.lock
+              timeout 3600 flock 9 || wrong "the install was being changed for an hour"
+            }
+
+            case "$1 ${2-}" in
+              "daily ")
+                trap 'exit 0' TERM INT
+                while :; do
+                  if old 86400; then sh "$0" due || echo "trying again in an hour" >&2; fi
+                  if [ -e "$state/wrong" ]; then sleep 3600 & else sleep 300 & fi
+                  wait $!
+                done ;;
+              # One may have been taken while this one waited for the lock.
+              "due ") lock; if old 86400; then backup; fi ;;
+              "now ") lock; backup ;;
+              "now locked") backup ;;
+              "new locked") rm -f "$state/made"; backup ;;
+              "health ")
+                if [ -e "$state/made" ] && [ ! -e /backup/restic/config ]; then echo "$gone"; exit 1; fi
+                if [ -e "$state/wrong" ]; then cat "$state/wrong"; exit 1; fi
+                if [ -e "$state/last" ] && old 93600; then
+                  echo "there was none for more than a day: 'zerg backup' takes one now, and says what is wrong"
+                  exit 1
+                fi ;;
+              *) echo "backup.sh: daily, now, new or health" >&2; exit 2 ;;
+            esac
+        mounts:
+          - { file: backup.sh, at: /zerg/backup.sh }
+          - { file: not-backed-up, at: /zerg/not-backed-up }
+          - { root: data, at: /data, read_only: true }
+          - { root: install, at: /install, read_only: true }
+          - { root: backup, at: /backup }
+          - { data: dumps, at: /dumps }
+          - { data: state, at: /state }
+        health:
+          test: [sh, /zerg/backup.sh, health]
+        depends_on: [dot-dump]
+
+      # Waits to be asked, then copies each of kuri-dot's databases, whole
+      # or not at all.
+      - name: dot-dump
+        image_of: gateway
+        licence: blessing
+        memory: 128m
+        user: "10002:10002"
+        files:
+          dump.sh: |
+            set -u
+            umask 077
+            cd /dumps
+            trap 'exit 0' TERM INT
+            all() {
+              for name in household chat; do
+                sqlite3 "file:/household/state/$name.sqlite?mode=ro" ".timeout 20000" ".backup $name.part" || return 1
+                [ "$(sqlite3 "$name.part" 'PRAGMA quick_check')" = ok ] || return 1
+                mv "$name.part" "$name.sqlite" || return 1
+              done
+            }
+            while :; do
+              if [ -e ask ]; then
+                # The question last: once it is gone, what is there answers it.
+                rm -f done wrong ./*.part ./*.sqlite
+                rm -f ask
+                if all; then touch done; else rm -f ./*.part; touch wrong; fi
+              fi
+              sleep 1 & wait $!
+            done
+        entrypoint: [sh, /zerg/dump.sh]
+        mounts:
+          - { file: dump.sh, at: /zerg/dump.sh }
+          - { data: dumps/household, at: /dumps, owner: "10002:10002" }
+          - { data: dot, service: household, at: /household, read_only: true }
+        health:
+          test: [test, -w, /dumps]
+        depends_on: [dot]

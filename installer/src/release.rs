@@ -88,7 +88,7 @@ fn manifest_of(program: &Path, tier: Tier) -> Result<Manifest, String> {
     match (dir, tier) {
         (Some(dir), _) => loaded(dir, tier),
         (None, Tier::Base) => Ok(Manifest::base()),
-        (None, Tier::Home) => Err("this build has no home edition".into()),
+        (None, Tier::Home) => Ok(Manifest::home()),
     }
 }
 
@@ -208,7 +208,45 @@ pub(crate) mod tests {
             assert_eq!(other, Manifest::base(), "{program}");
         }
         assert_eq!(manifest(Tier::Base).unwrap(), Manifest::base());
-        assert!(manifest(Tier::Home).is_err());
+        assert_eq!(manifest(Tier::Home).unwrap(), Manifest::home());
+    }
+
+    #[test]
+    fn a_release_has_a_home_edition_only_if_it_brought_one() {
+        let dir = release("release-home");
+        let program = dir.join("bin/zerg");
+        let e = manifest_of(&program, Tier::Home).unwrap_err();
+        assert!(e.contains("this release has no home edition"), "{e}");
+
+        let source = include_str!("../../stack/home.yaml");
+        let at = "        role: gateway\n";
+        let named = format!("{at}        image: registry.example/pub\n        tag: \"1.0\"\n");
+        let stack = source.replacen(at, &named, 1);
+        fs::write(dir.join(HOME), &stack).unwrap();
+        let text = fs::read_to_string(dir.join(LIST)).unwrap();
+        let mut list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let pubs = json!({
+            "kind": "image", "name": "registry.example/pub", "version": "1.0",
+            "digest": id("pub"), "image": {"config": id("the config of pub")},
+        });
+        // Everything else a home runs is in the base tier's list already.
+        let e = manifest_of(&program, Tier::Home).unwrap_err();
+        assert!(e.contains("registry.example/pub:1.0 has no digest"), "{e}");
+        list["parts"].as_array_mut().unwrap().push(pubs);
+        fs::write(dir.join(LIST), list.to_string()).unwrap();
+        let m = manifest_of(&program, Tier::Home).unwrap();
+        assert_eq!(m.images_missing(&Answers::of(Tier::Home)).count(), 0);
+        assert_eq!(
+            Manifest::home()
+                .images_missing(&m.default_answers())
+                .count(),
+            1
+        );
+
+        // Neither passes for the other.
+        fs::write(dir.join(STACK), &stack).unwrap();
+        let e = manifest_of(&program, Tier::Base).unwrap_err();
+        assert!(e.contains("it is of the home edition"), "{e}");
     }
 
     #[test]

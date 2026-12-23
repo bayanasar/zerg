@@ -1568,6 +1568,151 @@ mod tests {
         assert!(!y.contains(" $VALKEY_PASSWORD"));
     }
 
+    use crate::fake::home_answers;
+
+    /// A home with a domain of its own.
+    fn anywhere() -> Answers {
+        let mut a = home_answers();
+        a.portal_domain = "home.example.com".into();
+        a.home.as_mut().unwrap().reach = crate::answers::Reach::Anywhere;
+        a
+    }
+
+    fn home_caddyfile(a: &Answers) -> String {
+        rendered(&Manifest::home(), a).files["config/caddy/Caddyfile"].clone()
+    }
+
+    #[test]
+    fn a_homes_pages_are_served_with_the_policy_they_need() {
+        let c = home_caddyfile(&home_answers());
+        for name in [
+            "home.local",
+            "pub-home.local",
+            "setup-home.local",
+            "relay-home.local",
+        ] {
+            assert!(
+                c.contains(&format!("\n{name} {{\n\timport certificates\n")),
+                "{name}: {c}"
+            );
+        }
+        // The relay's page is reached by both, and nothing else is.
+        let policy = "header Content-Security-Policy \"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'{styles}; img-src 'self' https://staticdelivery.nexusmods.com; connect-src 'self' https://relay-home.local wss://relay-home.local https://api.nexusmods.com https://staticdelivery.nexusmods.com; base-uri 'self'; form-action 'none'; frame-ancestors 'none'\"\n";
+        assert_eq!(c.matches(policy).count(), 2, "{c}");
+        assert_eq!(c.matches("header Cache-Control no-cache").count(), 2);
+        let says = "\thandle /.kuri/app.json {\n\t\theader Content-Type application/json\n\t\trespond `{\"kind\":\"app\",\"name\":\"kuri-pub\",\"channel\":\"stable\",\"setup\":\"https://setup-home.local\",\"elsewhere\":{}}`\n\t}\n";
+        assert!(c.contains(says), "{c}");
+        assert!(c.contains("map {file./pages/stable/index.html} {styles} {"));
+        assert!(c.contains("map {file./setup-page/now/index.html} {styles} {"));
+        // Nothing answers for the previews until what shows them runs.
+        assert!(!c.contains("preview"), "{c}");
+    }
+
+    #[test]
+    fn a_page_at_another_port_names_it_wherever_it_names_the_relay() {
+        let mut a = home_answers();
+        a.entry.https_port = 8443;
+        let c = home_caddyfile(&a);
+        let relay = "https://relay-home.local:8443 wss://relay-home.local:8443 ";
+        assert!(c.contains(relay), "{c}");
+        assert!(c.contains("\"setup\":\"https://setup-home.local:8443\""));
+    }
+
+    #[test]
+    fn a_home_with_its_own_domain_has_public_certificates() {
+        let (m, a) = (Manifest::home(), anywhere());
+        let c = home_caddyfile(&a);
+        assert!(!c.contains("certificates"), "{c}");
+        assert!(!c.contains("ca.crt") && !c.contains("step-ca"), "{c}");
+        assert!(c.contains("\npub.home.example.com {\n\tmap "), "{c}");
+        let services = services(&m, &a);
+        for gone in ["step-ca", "names"] {
+            assert!(!services.contains_key(gone), "{gone}");
+        }
+        let caddy = &services["caddy"];
+        assert!(!serde_norway::to_string(caddy).unwrap().contains("ca-certs"));
+        let waits = caddy["depends_on"].as_mapping().unwrap();
+        assert!(!waits.contains_key("step-ca"));
+    }
+
+    #[test]
+    fn a_home_is_reached_by_its_entry_alone_and_no_program_of_pubs_is_root() {
+        let (m, a) = (Manifest::home(), home_answers());
+        for (name, c) in services(&m, &a) {
+            let name = name.as_str().unwrap();
+            assert_eq!(c.get("ports").is_some(), name == "caddy", "{name}");
+            let image = c["image"].as_str().unwrap();
+            let user = c.get("user").and_then(|u| u.as_str()).unwrap_or("");
+            if image.contains("/pub:") {
+                let (uid, gid) = user
+                    .split_once(':')
+                    .unwrap_or_else(|| panic!("{name}: {user:?}"));
+                assert_ne!(uid.parse::<u32>().unwrap(), 0, "{name}");
+                assert_ne!(gid.parse::<u32>().unwrap(), 0, "{name}");
+            }
+            let on_the_machines = c.get("network_mode").is_some_and(|n| n == "host");
+            assert_eq!(on_the_machines, name == "names", "{name}");
+            if on_the_machines {
+                assert!(c.get("networks").is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_is_beside_the_files_sees_them_and_they_have_to_be_there() {
+        let (m, mut a) = (Manifest::home(), home_answers());
+        a.home.as_mut().unwrap().folder = "/mnt/it's/pub".into();
+        a.home.as_mut().unwrap().files_user = "1234:1235".into();
+        let services = services(&m, &a);
+        for (name, c) in &services {
+            let mounts =
+                serde_norway::to_string(c.get("volumes").unwrap_or(&serde_norway::Value::Null))
+                    .unwrap();
+            let sees = mounts.contains("/mnt/it's");
+            let may = ["files", PREPARE].contains(&name.as_str().unwrap());
+            assert_eq!(sees, may, "{name:?}: {mounts}");
+        }
+        let files = &services["files"];
+        assert_eq!(files["user"], "1234:1235");
+        let folder = files["volumes"].as_sequence().unwrap().last().unwrap();
+        assert_eq!(folder["source"], "/mnt/it's/pub");
+        assert_eq!(folder["target"], "/files");
+        assert_eq!(folder["bind"]["create_host_path"], false);
+        // Made for whoever it is, by the one job that may.
+        let script = services[PREPARE]["entrypoint"][2].as_str().unwrap();
+        let line = r"folder '/mnt/it'\''s/pub' '/zerg-folder/pub' 1234:1235";
+        assert!(script.contains(line), "{script}");
+        assert!(services[PREPARE]["volumes"][1] == "/mnt/it's:/zerg-folder");
+    }
+
+    #[test]
+    fn a_home_backs_up_all_but_what_it_makes_again() {
+        let files = rendered(&Manifest::home(), &home_answers()).files;
+        let left_out = &files["config/restic/not-backed-up"];
+        for path in [
+            "entry/caddy",
+            "home/page",
+            "page/www",
+            "backup/state",
+            "household/dot/state/chat.sqlite-wal",
+        ] {
+            assert!(
+                left_out.lines().any(|l| l == format!("/data/{path}")),
+                "{path}: {left_out}"
+            );
+        }
+        for kept in [
+            "gateway",
+            "setup",
+            "dumps",
+            "beside",
+            "/dot/state\n",
+            "ca/certs",
+        ] {
+            assert!(!left_out.contains(kept), "{kept}: {left_out}");
+        }
+    }
+
     /// The job that makes the folder, run as it is on a machine of its own.
     #[cfg(unix)]
     #[test]

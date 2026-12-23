@@ -28,16 +28,21 @@ pub fn start_page(m: &Manifest, a: &Answers) -> String {
         })
         .chain(sites(m, a).filter_map(|s| Some(listed(&s.host, s.page.as_ref()?, ""))))
         .collect();
-    let page = match m.own_authority(a) {
-        Some(_) => without_marks(PAGE),
-        None => without_certificate(PAGE),
+    let page = match (m.own_authority(a), &a.home) {
+        (Some(_), None) => without_marks(PAGE),
+        (Some(_), Some(_)) => for_a_home(&without_marks(PAGE)),
+        (None, _) => without_certificate(PAGE),
     };
     page.replace("{{services}}", services.trim_end())
         .replace("{{start}}", &text(&a.start_url()))
         // Last: it is the one a person typed.
         .replace(
             "{{organisation}}",
-            &text(a.organisation.as_deref().unwrap_or("Zerg")),
+            &text(match (&a.organisation, &a.home) {
+                (Some(name), _) => name,
+                (None, Some(_)) => "Home",
+                (None, None) => "Zerg",
+            }),
         )
 }
 
@@ -59,6 +64,30 @@ fn without_certificate(page: &str) -> String {
     format!("{before}{after}")
 }
 
+/// What it says of an administrator, as a household knows it, and the
+/// systems at a home are more often phones.
+const AT_HOME: [(&str, &str); 3] = [
+    (
+        "The first time on this computer",
+        "The first time on this device",
+    ),
+    (
+        "this computer does not know the certificate of these pages yet. An administrator may have set that up for all computers here; if not:",
+        "this device does not know the certificate of these pages yet. Do this once, and then open the pages above:",
+    ),
+    (
+        "with the one your administrator has: <code>zerg apply</code> and <code>zerg verify</code> show it.",
+        "with the one on the screen where pub was installed, and take it only if they are the same.",
+    ),
+];
+
+fn for_a_home(page: &str) -> String {
+    AT_HOME.iter().fold(page.to_string(), |p, (old, new)| {
+        debug_assert!(p.contains(old), "the page says {old:?}");
+        p.replacen(old, new, 1)
+    })
+}
+
 /// `s` as it is written in HTML.
 fn text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -78,7 +107,7 @@ fn text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::Provider;
+    use crate::answers::{Provider, Reach, Tier};
 
     #[test]
     fn it_leads_to_the_services_the_answers_keep() {
@@ -115,5 +144,26 @@ mod tests {
         let page = start_page(&m, &Answers::default());
         assert!(page.contains("https://page.zerg.internal"), "{page}");
         assert!(!page.contains("ca.crt") && !page.contains("{{"), "{page}");
+    }
+
+    #[test]
+    fn a_home_is_told_of_a_certificate_only_where_it_has_one_of_its_own() {
+        let m = Manifest::home();
+        let mut a = Answers::of(Tier::Home);
+        let page = start_page(&m, &a);
+        assert!(page.contains("<h1>Home</h1>"), "{page}");
+        assert!(page.contains("<a href=\"https://pub-home.local\">Home</a>"));
+        assert!(page.contains("<a href=\"https://setup-home.local\">Setup</a>"));
+        // The relay is for the pages, not for people.
+        assert!(!page.contains("https://relay"));
+        assert!(page.contains("http://home.local/ca.crt"));
+        assert!(!page.contains("dministrator"), "{page}");
+        assert!(!page.contains("{{"), "{page}");
+        a.portal_domain = "home.example.com".into();
+        a.home.as_mut().unwrap().reach = Reach::Anywhere;
+        let page = start_page(&m, &a);
+        assert!(page.contains("<a href=\"https://pub.home.example.com\">Home</a>"));
+        assert!(!page.contains("ca.crt"), "{page}");
+        assert!(!page.contains("{{"), "{page}");
     }
 }

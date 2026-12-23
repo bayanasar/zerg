@@ -1,0 +1,17 @@
+version: 1
+tier: home
+portal_domain: home.local
+home:
+  owner:
+    name: ana
+    called: Ana
+  reach: home
+  folder: /srv/pub
+  files_user: 1000:1000
+data_dir: /srv/zerg
+backup_dir: /srv/zerg-backup
+model_provider: none
+office: false
+windows_landing: auto
+images:
+  gateway: registry.example.com/pub:1.0

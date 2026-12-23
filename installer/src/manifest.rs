@@ -19,6 +19,8 @@ pub const MANIFEST_VERSION: u32 = 1;
 
 /// The base tier's manifest, as shipped.
 pub const BASE: &str = include_str!("../../stack/base.yaml");
+/// The home tier's.
+pub const HOME: &str = include_str!("../../stack/home.yaml");
 
 /// The login's setting that names the file of its master key.
 pub const LOGIN_KEY_FILE: &str = "LAIR_KEY_FILE";
@@ -655,6 +657,11 @@ impl Manifest {
     /// this does not fail in a released installer.
     pub fn base() -> Manifest {
         Manifest::from_yaml(BASE).expect("the built-in manifest is valid")
+    }
+
+    /// The home tier's, in the same way.
+    pub fn home() -> Manifest {
+        Manifest::from_yaml(HOME).expect("the built-in manifest is valid")
     }
 
     pub fn containers(&self) -> impl Iterator<Item = (&Service, &Container)> {
@@ -2286,11 +2293,118 @@ mod tests {
         }
     }
 
+    /// The home tier's manifest with a change, which has to be one.
+    fn home_with(old: &str, new: &str) -> Result<Manifest, String> {
+        assert!(HOME.contains(old), "the manifest has {old:?}");
+        Manifest::from_yaml(&HOME.replacen(old, new, 1))
+    }
+
+    #[test]
+    fn a_page_of_the_entrys_is_held_to_its_policy() {
+        Manifest::home();
+        let wrong = [
+            (
+                "frame-ancestors 'none'",
+                "form-action 'self'",
+                "frame-ancestors",
+            ),
+            ("base-uri 'self';", "", "base-uri"),
+            ("default-src 'none'; script", "script", "default-src"),
+            (
+                "'self'{{styles}}",
+                "'self' 'unsafe-inline'",
+                "'unsafe-inline'",
+            ),
+            ("'wasm-unsafe-eval'", "'unsafe-eval'", "'unsafe-eval'"),
+            ("connect-src 'self'", "connect-src *", "not a plain one"),
+            ("{{wss:relay}}", "{{wss:relais}}", "no route has that host"),
+            (
+                "files: /setup-page/now",
+                "files: /etc/caddy",
+                "not in what the entry has",
+            ),
+            (
+                "file: /pages/stable.json",
+                "file: /data/x/../y",
+                "not in what",
+            ),
+            ("\"elsewhere\":{}}'", "\"elsewhere\":{}'", "is not JSON"),
+            ("- host: setup\n", "- host: pub\n", "used twice"),
+        ];
+        for (old, new, why) in wrong {
+            let e = home_with(old, new).unwrap_err();
+            assert!(e.contains(why), "{new:?}: {e}");
+        }
+        let sites = "        sites:\n          - { host: pub, files: /state/x, policy: x }\n";
+        let at = "        role: gateway\n";
+        let e = home_with(at, &format!("{at}{sites}")).unwrap_err();
+        assert!(e.contains("only the entry does that"), "{e}");
+    }
+
+    #[test]
+    fn what_is_paired_has_a_gateway_to_pair_with() {
+        for role in ["gateway", "home_setup"] {
+            let e = home_with(&format!("        role: {role}\n"), "").unwrap_err();
+            assert!(e.contains("a home has one"), "{role}: {e}");
+        }
+        for (old, new) in [
+            (
+                "ticket: /state/own/home.ticket",
+                "ticket: /zerg/home.ticket",
+            ),
+            ("kept: /data/state/gateway", "kept: /dumps/gateway"),
+            ("as: [back-end]", "as: [\"back end\"]"),
+        ] {
+            let e = home_with(old, new).unwrap_err();
+            assert!(e.contains("left and kept in its own data"), "{new}: {e}");
+        }
+    }
+
+    #[test]
+    fn what_a_home_can_do_without_is_said() {
+        let e = home_with("        does_without: [certificates]\n", "").unwrap_err();
+        assert!(e.contains("may leave out"), "{e}");
+        let e = home_with("does_without: [certificates]", "does_without: [household]");
+        assert!(e
+            .unwrap_err()
+            .contains("not a service the answers may leave out"));
+        let m = Manifest::home();
+        let (_, caddy) = m.container("caddy").unwrap();
+        let mut a = m.default_answers();
+        assert_eq!(m.waits_for(caddy, &a).count(), 2);
+        let mounts = m.mounts(caddy, &a).count();
+        a.home.as_mut().unwrap().reach = crate::answers::Reach::Anywhere;
+        a.portal_domain = "home.example.com".into();
+        assert_eq!(m.waits_for(caddy, &a).count(), 1);
+        assert_eq!(m.mounts(caddy, &a).count(), mounts - 1);
+        assert!(m.own_authority(&a).is_none());
+        let names = m.names(&a);
+        assert_eq!(names[0], "home.example.com");
+        assert!(names.contains(&"relay.home.example.com".to_string()));
+        assert!(!names.iter().any(|n| n.starts_with("preview")), "{names:?}");
+    }
+
     #[test]
     fn the_folder_is_a_homes_alone() {
         let y = BASE.replacen("{ root: data, at: /data,", "{ root: folder, at: /data,", 1);
         assert_ne!(y, BASE);
         let e = Manifest::from_yaml(&y).unwrap_err();
         assert!(e.contains("only a home chooses"), "{e}");
+    }
+
+    #[test]
+    fn a_home_backs_up_as_a_company_does() {
+        // One script in two manifests, but for what is dumped and how.
+        let script = |m: &Manifest| m.container("restic").unwrap().1.files["backup.sh"].clone();
+        let (base, home) = (script(&Manifest::base()), script(&Manifest::home()));
+        let same = base
+            .replace("databases=\"postgres mariadb\"", "databases=\"household\"")
+            .replace("/dumps/*/*.sql\n", "/dumps/*/*.sqlite\n")
+            .replace(
+                "keeps its secrets, and with them what the\n# login has in its database, from changing halfway through.",
+                "keeps its secrets from changing halfway\n# through.",
+            );
+        assert_ne!(same, base);
+        assert_eq!(home, same);
     }
 }
