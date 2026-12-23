@@ -170,7 +170,7 @@ folder_make) # DIR PATH USER: the household's folder, whose it is said to be.
 	# What is in it is that user's to make, so that root makes nothing where
 	# the user could have the way lead elsewhere, as in their own home. What
 	# cannot be made like this, `prepare` makes or says why.
-	if [ "$(id -u)" = 0 ]; then
+	if [ "$(id -u)" = 0 ] && [ "${owner%%:*}" != 0 ]; then
 		# The store is for no one else, as the program makes it too.
 		for made in 700:store 755:delivered; do
 			at=$2/${made#*:}

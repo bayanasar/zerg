@@ -50,6 +50,8 @@ jobs:
             SUDO=$(command -v sudo || true)
             $SUDO apt-get update -qq
             $SUDO apt-get install -y -qq openssh-server
+            # Root's needs it, and where no service is started nobody made it.
+            $SUDO mkdir -p /run/sshd
           fi
       - name: Tests
         run: cargo test --offline --locked

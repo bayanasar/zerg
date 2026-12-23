@@ -134,7 +134,9 @@ fn what_is_run_there_is_what_was_meant() {
     let out = there.run(script, &args, &input, SOON).unwrap();
     assert_eq!(out.code, Some(6));
     assert_eq!(out.stdout, "a b|it's|$HOME||\\n|400000\n");
-    assert_eq!(out.stderr, "it's\n");
+    // Where root runs the tests, the server speaks here too, of its own work.
+    let said = out.stderr.lines().filter(|l| !l.starts_with("debug1: "));
+    assert_eq!(said.collect::<Vec<_>>(), ["it's"]);
     // One that is slow is not waited for without end.
     let e = there.run("sleep 30", &[], b"", Duration::from_secs(1));
     assert!(e.unwrap_err().contains("not answered"));
