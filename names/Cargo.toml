@@ -1,0 +1,11 @@
+[package]
+name = "zerg-names"
+version = "0.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+description = "Answers for the names of a home on its own network (mDNS), so that no one has to keep them"
+
+[dependencies]
+mdns-sd = { version = "0.23", default-features = false }
+signal-hook = { version = "0.4", default-features = false }
