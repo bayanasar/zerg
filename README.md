@@ -175,7 +175,7 @@ so that you first build it from source, once, which takes about an hour.
 sudo zerg install home
 ```
 
-It asks for your name, a folder for your files, whether you want to use it
+It asks for your name, where your files are to be, whether you want to use it
 at home or from anywhere, and a folder for the copies it makes every day. It
 shows what it will do, and does it if you agree. Then it shows two codes to
 scan:
@@ -217,6 +217,30 @@ A folder is one or the other, so that who may read a book is asked in one place
 only. The library is [Kavita](https://www.kavitareader.com), which nobody has
 to sign in to.
 
+**Files on a NAS.** Your files can stay on another machine of your home that
+has the disks, also one that is too old or too small for Docker. It needs
+Linux 3.10 or later on an x86-64, ARMv7 or 64-bit ARM processor, and SSH, which
+most have a switch for in their settings. Answer `nas` when `zerg` asks where
+your files are to be, and it asks for:
+
+- the address of the NAS and an account there. First it shows the key of the
+  machine that answers: compare it with the one the NAS shows, so that you type
+  your password to no other. The password goes to `ssh` and is kept nowhere;
+- the folder for your files there, and whose they are to be;
+- where this machine sees a folder of the NAS, if it does, over NFS or SMB. The
+  library reads books through that, and changes nothing. Without one there is
+  no library, and all else works.
+
+It puts one program and the pages on the NAS, in a folder of its own, and
+starts it. Only that program changes your files. It opens no port there: it
+finds its way to this machine, which opens one for it, 4455 for UDP. Many a NAS
+starts nothing by itself that was not entered in its own settings: `zerg` then
+says at the end what to enter where, so that your files are there again after
+the NAS was switched off.
+
+Have your router always give this machine the same address, since the program
+looks for it there. If it changed all the same, run `sudo zerg install` again.
+
 **The copies** hold who is in the household, their devices, chat, how far each
 has read, every setting and key. They do not hold the files in your folder: back those up
 yourself. ["Backups"](#backups) and ["Restoring"](#restoring) work as they do
@@ -224,8 +248,7 @@ for a company. Put a copy of your folder in its place first; a restored home
 does not start without it, unless you make an empty one. Every device gets in
 as before, if the home has the same name.
 
-**Not yet.** Pub's app for phones and the assistant cannot be added yet, nor
-can your files be on another machine than this one.
+**Not yet.** Pub's app for phones and the assistant cannot be added yet.
 
 ## Changing something
 

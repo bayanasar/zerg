@@ -135,7 +135,8 @@ COPY --from=dot /out/ /usr/local/bin/
 COPY --from=pub /out/ /usr/local/bin/
 COPY --from=names /out/ /usr/local/bin/
 COPY --from=versioned /pages/ /pages/
-# `zerg file-server` takes these out; nothing here runs them.
+# `zerg` takes these out for a home whose files are on a NAS; nothing here
+# runs them.
 COPY --from=file-server /out/ /file-server/
 # Nobody of the machine's; an install says who runs each container.
 USER 10001:10001

@@ -390,6 +390,11 @@ services:
   # The household's books. Kavita reads the folder the owner chose and can
   # change nothing in it, and like all but the entry it has no way out to the
   # internet. Only the bridge asks it anything: that says who may read what.
+  # Every container of the home can reach Kavita, so what keeps a book from
+  # someone who may not read it is Kavita's own login. The bridge has the key
+  # and the password of its admin, and each person's key, in its state,
+  # `bridge`, which it closes to everyone else and no other container mounts
+  # but the backup's, to read it.
   - name: library
     component: Kavita, kuri-pub-library
     when: files_seen
