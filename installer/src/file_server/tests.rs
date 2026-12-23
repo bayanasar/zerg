@@ -255,6 +255,24 @@ fn a_ticket_goes_nowhere_but_to_its_program() {
     assert_eq!(fs::read_to_string(s.at("mine")).unwrap(), "a file of mine");
     let ticket = fs::symlink_metadata(s.state("depot/gateway.ticket")).unwrap();
     assert!(ticket.is_file());
+    // Nor into a folder of that name, or one that a link there leads to.
+    let folder = s.at("folder");
+    fs::create_dir(&folder).unwrap();
+    let nothing_in = |folder: &Path| fs::read_dir(folder).unwrap().next().is_none();
+    let name = s.state("depot/gateway.ticket");
+    fs::remove_file(&name).unwrap();
+    std::os::unix::fs::symlink(&folder, &name).unwrap();
+    assert!(give("depot").unwrap_err().contains("is a folder"));
+    assert!(nothing_in(&folder));
+    fs::remove_file(&name).unwrap();
+    fs::create_dir(&name).unwrap();
+    assert!(give("depot").unwrap_err().contains("is a folder"));
+    assert!(nothing_in(&name));
+    // Nor where the program's own folder is a link.
+    fs::remove_dir_all(s.state("depot")).unwrap();
+    std::os::unix::fs::symlink(&folder, s.state("depot")).unwrap();
+    assert!(give("depot").unwrap_err().contains("is not there"));
+    assert!(nothing_in(&folder));
     // A program that was never started has no folder, and is given none.
     assert!(give("drive").is_err());
     let empty = ask(&Here, &["ticket", &s.agreed.program, "own"], b"", ASK_LIMIT);
