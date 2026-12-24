@@ -182,7 +182,12 @@ fn own_ports(engine: &dyn Engine) -> BTreeSet<u16> {
 
 /// Reads the machine as the install needs it: what the install itself
 /// already uses is not in its way.
-fn look(answers: &Answers, engine: Option<&Docker>, egress: &[String]) -> Facts {
+fn look(
+    answers: &Answers,
+    manifest: &Manifest,
+    engine: Option<&Docker>,
+    egress: &[String],
+) -> Facts {
     let mut facts = probe::preflight(egress);
     if let (Some(engine), Some(_), false) = (
         engine,
@@ -191,10 +196,11 @@ fn look(answers: &Answers, engine: Option<&Docker>, egress: &[String]) -> Facts 
     ) {
         let own = own_ports(engine);
         // Another program may have a port of ours only while ours is not up.
-        let entry = [answers.entry.http_port, answers.entry.https_port];
+        let mut ours = BTreeSet::from([answers.entry.http_port, answers.entry.https_port]);
+        ours.extend(manifest.direct_ports(answers).map(|(_, _, port)| port));
         facts
             .listening_tcp
-            .retain(|p| !(own.contains(p) && entry.contains(p)));
+            .retain(|p| !(own.contains(p) && ours.contains(p)));
     }
     facts
 }
@@ -208,6 +214,10 @@ fn asking(facts: &Facts, manifest: &Manifest) -> Asking {
             .images_missing(&manifest.default_answers())
             .next()
             .map(str::to_string),
+        address: verify::own_address().and_then(|a| match a {
+            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+            _ => None,
+        }),
     }
 }
 
@@ -274,7 +284,12 @@ pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<
     let engine = |a: &Answers| Docker::new(dir, &a.project);
     // Nothing is tried on the network until the answers say what the
     // install needs to reach.
-    let mut facts = look(&before, known.then(|| engine(&before)).as_ref(), &[]);
+    let mut facts = look(
+        &before,
+        &manifest,
+        known.then(|| engine(&before)).as_ref(),
+        &[],
+    );
     if before.home.is_none() {
         eprint!("{}", crate::facts_summary(&facts));
     }
@@ -394,7 +409,7 @@ fn apply_as(
         .into_iter()
         .collect();
     let manifest = release::manifest(answers.tier)?;
-    let mut facts = look(&answers, Some(&engine), &egress);
+    let mut facts = look(&answers, &manifest, Some(&engine), &egress);
     look_up_names(&mut facts, &answers, &manifest);
     let plan = plan::plan(&facts, &answers, &manifest)?;
     if !(shown && plan.ready) {

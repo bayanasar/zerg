@@ -133,7 +133,7 @@ pub fn render(m: &Manifest, a: &Answers, network: Subnet) -> Result<Rendered, St
 
 /// The secrets the services the answers keep use, by name.
 pub fn needed_secrets<'a>(m: &'a Manifest, a: &Answers) -> Vec<&'a Secret> {
-    let names: BTreeSet<&str> = m.wanted(a).flat_map(|(_, c)| c.secrets()).collect();
+    let names: BTreeSet<&str> = m.wanted(a).flat_map(|(_, c)| c.secrets_with(a)).collect();
     names.into_iter().filter_map(|n| m.secret(n)).collect()
 }
 
@@ -456,7 +456,8 @@ impl Renderer<'_> {
     /// A container's secret variables, by the secret each holds. The
     /// database is also given every password of the databases it makes.
     fn secret_vars(&self, c: &Container) -> BTreeMap<String, String> {
-        let mut vars = c.secret_env.clone();
+        let own = c.secret_env_with(self.a);
+        let mut vars: BTreeMap<_, _> = own.map(|(k, v)| (k.clone(), v.clone())).collect();
         if let Some(o) = &c.oidc {
             vars.insert(o.id_env.clone(), secrets::client_id(&o.key));
             vars.insert(o.secret_env.clone(), secrets::client_secret(&o.key));
@@ -576,7 +577,7 @@ impl Renderer<'_> {
         }
         let mut networks = BTreeMap::from([(INTERNAL, internal)]);
         let outside = self.outside(c);
-        if c.egress || !c.publish.is_empty() || outside.is_some() {
+        if c.egress || !c.publish.is_empty() || c.direct.is_some() || outside.is_some() {
             networks.insert(EDGE, Attachment::default());
         }
         let network_mode = c.on_the_machines_network.as_ref().map(|_| "host");
@@ -643,6 +644,9 @@ impl Renderer<'_> {
                 };
                 format!("{on}:{port}:{port}/udp")
             }))
+            .chain(c.direct_ports().map(|(kind, port)| {
+                format!("{}:{port}:{port}/{kind}", bind_address(&a.entry.bind))
+            }))
             .collect();
         let mut command: Option<Vec<String>> = fill(&c.command)?;
         if let Some((option, at)) = outside {
@@ -662,8 +666,7 @@ impl Renderer<'_> {
             entrypoint: fill(&c.entrypoint)?,
             command,
             environment: c
-                .env
-                .iter()
+                .env_with(a)
                 .map(|(k, v)| Ok((k.clone(), literal(&expand(v, &ctx)?))))
                 .collect::<Result<_, String>>()?,
             env_file: (!self.secret_vars(c).is_empty())
@@ -873,7 +876,20 @@ impl Renderer<'_> {
                          \t}}\n"
                     );
                 }
-                (Login::Oidc | Login::Own, _) => s += &format!("\treverse_proxy {upstream}\n"),
+                (Login::Oidc | Login::Own, _) => {
+                    let below = m.wanted(a).filter_map(|(_, x)| Some((x, x.beneath.as_ref()?)));
+                    let below: Vec<_> = below.filter(|(_, b)| b.host == r.host).collect();
+                    for (x, b) in &below {
+                        s += &format!(
+                            "\t@{0} path {1} {1}/*\n\thandle @{0} {{\n\t\treverse_proxy {0}:{2}\n\t}}\n",
+                            x.name, b.path, x.ports[&b.port]
+                        );
+                    }
+                    s += &match below.is_empty() {
+                        true => format!("\treverse_proxy {upstream}\n"),
+                        false => format!("\thandle {{\n\t\treverse_proxy {upstream}\n\t}}\n"),
+                    };
+                }
             }
             s += "}\n";
         }
@@ -974,7 +990,7 @@ impl Renderer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answers::Provider;
+    use crate::answers::{Meetings, Provider};
     use crate::files::Scratch;
 
     fn manifest() -> Manifest {
@@ -997,10 +1013,17 @@ mod tests {
     fn everything() -> Answers {
         Answers {
             office: true,
+            meetings: meetings(),
             model_provider: Provider::Kimi,
             search: true,
             ..answers()
         }
+    }
+
+    fn meetings() -> Option<Meetings> {
+        Some(Meetings {
+            address: "192.168.1.10".parse().unwrap(),
+        })
     }
 
     fn rendered(m: &Manifest, a: &Answers) -> Rendered {
@@ -1118,20 +1141,20 @@ mod tests {
     fn optional_services_drop_out() {
         let m = manifest();
         let y = compose(&m, &everything());
-        for c in ["onlyoffice", "higress", "meilisearch"] {
+        for c in ["onlyoffice", "higress", "livekit", "meilisearch"] {
             assert!(y.contains(c), "{c}");
         }
         assert!(caddyfile(&everything()).contains("gateway.zerg.internal"));
         // Nothing in the base tier uses them yet: each runs only when the
         // answers ask for it, and its secrets are made only then.
         let y = compose(&m, &answers());
-        for c in ["onlyoffice", "higress", "meilisearch"] {
+        for c in ["onlyoffice", "higress", "livekit", "meilisearch"] {
             assert!(!y.contains(c), "{c}");
         }
         assert!(!caddyfile(&answers()).contains("office.zerg.internal"));
-        assert!(!needed_secrets(&m, &answers())
-            .iter()
-            .any(|s| s.name == "office-jwt-secret" || s.name == "search-master-key"));
+        assert!(!needed_secrets(&m, &answers()).iter().any(|s| {
+            ["office-jwt-secret", "search-master-key", "meetings-secret"].contains(&s.name.as_str())
+        }));
     }
 
     #[test]
@@ -1495,6 +1518,93 @@ mod tests {
             }
         }
         assert!(compose(&manifest(), &a).contains("https://login.zerg.internal:18443"));
+    }
+
+    #[test]
+    fn meetings_open_two_ports_and_are_told_where_people_reach_them() {
+        let with = |bind: &str| {
+            let mut a = answers();
+            a.meetings = meetings();
+            a.entry.bind = bind.into();
+            a
+        };
+        let words = |v: &serde_norway::Value| serde_norway::to_string(v).unwrap();
+        let a = with("0.0.0.0");
+        let s = services(&manifest(), &a);
+        let node = &s["livekit"];
+        assert_eq!(
+            words(&node["ports"]),
+            "- 0.0.0.0:7881:7881/tcp\n- 0.0.0.0:7882:7882/udp\n"
+        );
+        assert_eq!(words(&node["command"]), "- --node-ip\n- 192.168.1.10\n");
+        // By the one it is spoken to from inside, by the other from outside.
+        for network in [INTERNAL, EDGE] {
+            assert!(node["networks"].get(network).is_some(), "{network}");
+        }
+        assert!(node.get("depends_on").is_none());
+        // The port it is told what to do at is not among them, and the entry
+        // has its own two only.
+        assert!(!words(&node["ports"]).contains("7880"));
+        assert_eq!(s["caddy"]["ports"].as_sequence().unwrap().len(), 2);
+        // An entry kept to one address keeps these there too.
+        let s = services(&manifest(), &with("10.0.0.5"));
+        assert!(words(&s["livekit"]["ports"]).starts_with("- 10.0.0.5:7881:7881/tcp\n"));
+
+        let settings = &rendered(&manifest(), &a).files["config/livekit/node.yaml"];
+        let yaml: serde_norway::Value = serde_norway::from_str(settings).unwrap();
+        let rtc = &yaml["rtc"];
+        assert_eq!(rtc["ips"]["excludes"][0], Subnet::DEFAULT.to_string());
+        // Without one, browsers ask a server of Google's.
+        assert_eq!(rtc["stun_servers"][0], "192.168.1.10:7882");
+        assert_eq!(yaml["room"]["auto_create"], false);
+        assert_eq!(yaml["token_revocation"]["enabled"], true);
+    }
+
+    #[test]
+    fn the_login_and_the_node_have_the_same_key_and_no_file_does() {
+        let mut a = answers();
+        let of = |a: &Answers, name: &str| services(&manifest(), a)[name].clone();
+        let told = |a: &Answers| {
+            let environment = of(a, "lair")["environment"].clone();
+            let all = environment.as_mapping().unwrap().clone();
+            let names = all.keys().map(|k| k.as_str().unwrap().to_string());
+            names
+                .filter(|k| k.starts_with("LAIR_MEET"))
+                .collect::<Vec<_>>()
+        };
+        let secrets = |a: &Answers, name: &str| -> Option<String> {
+            let vars = rendered(&manifest(), a).env.remove(name)?;
+            vars.get("ZERG_MEETINGS_SECRET").cloned()
+        };
+        assert!(told(&a).is_empty());
+        assert_eq!(secrets(&a, "lair"), None);
+
+        a.meetings = meetings();
+        assert_eq!(told(&a), ["LAIR_MEET_KEY_FILE", "LAIR_MEET_NODE"]);
+        for name in ["lair", "livekit"] {
+            let secret = secrets(&a, name);
+            assert_eq!(secret.as_deref(), Some("meetings-secret"), "{name}");
+            // The file the start writes is in memory, and its user's alone.
+            let kept = of(&a, name)["tmpfs"][0].as_str().unwrap().to_string();
+            assert!(kept.starts_with("/run/zerg:mode=0700,uid="), "{kept}");
+        }
+        // What the login runs for the installer is not given it.
+        for other in ["lair-migrate", "lair-apply", "caddy"] {
+            assert_eq!(secrets(&a, other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_entry_sends_the_node_one_path_of_the_logins() {
+        let mut a = answers();
+        assert!(!caddyfile(&a).contains("/rtc"));
+        a.meetings = meetings();
+        let c = caddyfile(&a);
+        let login = c.split("\nlogin.zerg.internal {").nth(1).unwrap();
+        let login = login.split("\n}\n").next().unwrap();
+        let sent = "\t@livekit path /rtc /rtc/*\n\thandle @livekit {\n\t\treverse_proxy livekit:7880\n\t}\n\thandle {\n\t\treverse_proxy lair:8640\n\t}";
+        assert!(login.ends_with(sent), "{login}");
+        assert_eq!(c.matches("livekit:7880").count(), 1, "{c}");
     }
 
     #[test]

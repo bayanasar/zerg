@@ -21,6 +21,7 @@ which the others speak to over the network.
 | wiki | BookStack | `lscr.io/linuxserver/bookstack` | MIT; the image's scripts GPL-3.0 |
 | wiki | MariaDB | `docker.io/library/mariadb` | GPL-2.0 |
 | office | ONLYOFFICE Docs, community edition | `docker.io/onlyoffice/documentserver` | AGPL-3.0, with additional terms |
+| meetings | LiveKit server | `docker.io/livekit/livekit-server` | Apache-2.0 |
 | gateway | Higress | `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/all-in-one` | Apache-2.0 |
 | search | Meilisearch, community edition | `docker.io/getmeili/meilisearch` | MIT (LMDB: OpenLDAP) |
 | metrics | VictoriaMetrics, single-node, open source | `docker.io/victoriametrics/victoria-metrics` | Apache-2.0 |

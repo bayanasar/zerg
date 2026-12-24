@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::answers::Answers;
 use crate::backup;
-use crate::blueprint::Blueprint;
+use crate::blueprint::{Beneath, Blueprint};
 use crate::engine::Engine;
 use crate::files::others_may;
 use crate::home::Home;
@@ -98,6 +98,9 @@ impl Verify<'_> {
         if self.blueprint.lair.is_some() {
             checks.push(self.login());
             checks.push(self.known(secrets));
+        }
+        for b in &self.blueprint.beneath {
+            checks.push(self.beneath(b));
         }
         if let Some(home) = &self.blueprint.home {
             checks.push(self.household(home));
@@ -210,6 +213,19 @@ impl Verify<'_> {
             ),
             (s, _) => Err(format!("it answers {s}, and does not lead to the login")),
         }
+    }
+
+    /// The entry sends a path to the service that is to have it: with
+    /// nothing to show, that answers as only it does.
+    fn beneath(&self, b: &Beneath) -> Check {
+        let look = || match self.ask(&b.url, None)?.status {
+            s if s == b.answers => Ok(()),
+            s => Err(format!(
+                "{} answers {s}, and not as {} does: `zerg apply` sets the entry right",
+                b.url, b.container
+            )),
+        };
+        Check::new(format!("the entry leads to the {}", b.service), look())
     }
 
     /// What a computer that knows nothing of the install yet starts from.
@@ -449,7 +465,7 @@ pub fn records(b: &Blueprint) -> String {
 
 /// The address other computers most likely reach this machine at: the one
 /// it would itself send from. Nothing is sent to find it.
-fn own_address() -> Option<IpAddr> {
+pub fn own_address() -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // An address kept for examples, by RFC 5737.
     s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
@@ -575,6 +591,28 @@ mod tests {
         let (what, why) = i.only();
         assert_eq!(what, "https://login.zerg.internal answers");
         assert_eq!(why, "it answers with the error 404");
+    }
+
+    #[test]
+    fn meetings_whose_path_leads_elsewhere_do_not_pass() {
+        let mut i = install("meetings");
+        i.blueprint.beneath = vec![Beneath {
+            service: "meetings".into(),
+            container: "livekit".into(),
+            url: "https://login.zerg.example.com/rtc/validate".into(),
+            answers: 401,
+        }];
+        let url = i.blueprint.beneath[0].url.clone();
+        i.answers_with(&url, page(401, None, ""));
+        assert!(i.wrong().is_empty());
+        // The login's own answer to a path it does not have.
+        i.answers_with(&url, page(404, None, ""));
+        let (what, why) = i.only();
+        assert_eq!(what, "the entry leads to the meetings");
+        assert!(
+            why.contains("answers 404, and not as livekit does"),
+            "{why}"
+        );
     }
 
     #[test]

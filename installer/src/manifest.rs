@@ -9,10 +9,11 @@
 //! [`Manifest::validate`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::answers::{normal_absolute, Answers, Provider, Tier};
+use crate::answers::{normal_absolute, Answers, Meetings, Provider, Tier};
 use crate::network::Subnet;
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -121,6 +122,8 @@ pub enum When {
     ModelProvider,
     /// Only if `search` is answered yes.
     Search,
+    /// Only if `meetings` is answered.
+    Meetings,
     /// Only if the certificates are the install's own.
     OwnCertificates,
     /// Only if whoever has one of its names answers for it by itself.
@@ -129,6 +132,63 @@ pub enum When {
     FilesHere,
     /// Only if this machine sees any of them: it has them, or a share does.
     FilesSeen,
+}
+
+impl When {
+    /// Whether it is so with these answers.
+    fn so(self, answers: &Answers) -> bool {
+        match self {
+            When::Office => answers.office,
+            When::ModelProvider => answers.model_provider != Provider::None,
+            When::Search => answers.search,
+            When::Meetings => answers.meetings.is_some(),
+            When::OwnCertificates => answers.own_certificates(),
+            When::LocalNames => answers.local_names(),
+            When::FilesHere => answers.files_here(),
+            When::FilesSeen => answers.files_seen(),
+        }
+    }
+}
+
+/// Variables a container has with some answers only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub when: When,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secret_env: BTreeMap<String, String>,
+}
+
+/// Ports people's computers reach without the entry between, by the same
+/// number on the machine.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Direct {
+    /// Which of its ports, by name.
+    #[serde(default)]
+    pub tcp: Vec<String>,
+    #[serde(default)]
+    pub udp: Vec<String>,
+    /// Why the entry cannot carry it, in words.
+    pub why: String,
+}
+
+/// A path of another container's route that the entry sends here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Beneath {
+    /// The host of that route.
+    pub host: String,
+    /// The path, and with it all that is below. Nothing else comes here.
+    pub path: String,
+    /// One of the container's port names.
+    pub port: String,
+    /// A path within, and the status this container answers someone with
+    /// who asks for it with nothing to show: how it is told from the other.
+    pub asked: String,
+    pub answers: u16,
 }
 
 /// The port a home's gateway is reached at from another machine, as its
@@ -200,12 +260,18 @@ pub struct Container {
     /// appear in a rendered file other than the secrets' own.
     #[serde(default)]
     pub secret_env: BTreeMap<String, String>,
+    /// Those of both kinds that it has with some answers only.
+    #[serde(default)]
+    pub settings: Vec<Setting>,
     /// The ports it listens on, inside the internal network, by name.
     #[serde(default)]
     pub ports: BTreeMap<String, u16>,
     /// Ports published on the machine, by name. The entry's alone.
     #[serde(default)]
     pub publish: Vec<String>,
+    /// Ports published as they are, for what the entry cannot carry.
+    #[serde(default)]
+    pub direct: Option<Direct>,
     /// The gateway's alone, and only where the household's files are on
     /// another machine.
     #[serde(default)]
@@ -238,6 +304,9 @@ pub struct Container {
     /// How people reach it through the entry, and how they log in.
     #[serde(default)]
     pub route: Option<Route>,
+    /// The same, at a path of another container's route.
+    #[serde(default)]
+    pub beneath: Option<Beneath>,
     /// Pages the entry serves itself, from files. The entry's alone.
     #[serde(default)]
     pub sites: Vec<Site>,
@@ -579,19 +648,62 @@ impl Mount {
 }
 
 impl Container {
-    /// Every secret of the manifest's it uses, by name.
-    pub fn secrets(&self) -> impl Iterator<Item = &str> {
-        self.secret_env
-            .values()
+    /// Every secret of the manifest's it uses, by name, whatever the answers.
+    fn secrets(&self) -> impl Iterator<Item = &str> {
+        let some = self.settings.iter().flat_map(|s| s.secret_env.values());
+        let all = self.secret_env.values().chain(some);
+        all.chain(self.database.iter().map(|d| &d.password))
             .map(String::as_str)
-            .chain(self.database.iter().map(|d| d.password.as_str()))
+    }
+
+    fn settings<'a>(&'a self, answers: &'a Answers) -> impl Iterator<Item = &'a Setting> {
+        self.settings.iter().filter(|s| s.when.so(answers))
+    }
+
+    /// Its variables with these answers.
+    pub fn env_with<'a>(
+        &'a self,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = (&'a String, &'a String)> {
+        let some = self.settings(answers).flat_map(|s| &s.env);
+        self.env.iter().chain(some)
+    }
+
+    /// Its secret variables with these answers, by the secret each holds.
+    pub fn secret_env_with<'a>(
+        &'a self,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = (&'a String, &'a String)> {
+        let some = self.settings(answers).flat_map(|s| &s.secret_env);
+        self.secret_env.iter().chain(some)
+    }
+
+    /// The secrets it needs with these answers, by name.
+    pub fn secrets_with<'a>(&'a self, answers: &'a Answers) -> impl Iterator<Item = &'a str> {
+        self.secret_env_with(answers)
+            .map(|(_, secret)| secret)
+            .chain(self.database.iter().map(|d| &d.password))
+            .map(String::as_str)
+    }
+
+    /// The ports it opens on the machine beside the entry's, for TCP and
+    /// for UDP.
+    pub fn direct_ports(&self) -> impl Iterator<Item = (&'static str, u16)> + '_ {
+        self.direct.iter().flat_map(|d| {
+            let of = |kind, names: &'_ [String]| -> Vec<(&'static str, u16)> {
+                names.iter().map(|p| (kind, self.ports[p])).collect()
+            };
+            [of("tcp", &d.tcp), of("udp", &d.udp)].concat()
+        })
     }
 
     /// Every string a placeholder may be in.
     fn templated(&self) -> impl Iterator<Item = &str> {
         let owners = self.mounts.iter().filter_map(|m| m.owner.as_ref());
+        let some = self.settings.iter().flat_map(|s| s.env.values());
         self.env
             .values()
+            .chain(some)
             .chain(self.files.values())
             .chain(self.entrypoint.iter().flatten())
             .chain(self.command.iter().flatten())
@@ -610,16 +722,7 @@ impl Container {
 impl Service {
     /// Whether the answers keep this service.
     pub fn wanted(&self, answers: &Answers) -> bool {
-        match self.when {
-            None => true,
-            Some(When::Office) => answers.office,
-            Some(When::ModelProvider) => answers.model_provider != Provider::None,
-            Some(When::Search) => answers.search,
-            Some(When::OwnCertificates) => answers.own_certificates(),
-            Some(When::LocalNames) => answers.local_names(),
-            Some(When::FilesHere) => answers.files_here(),
-            Some(When::FilesSeen) => answers.files_seen(),
-        }
+        self.when.is_none_or(|when| when.so(answers))
     }
 
     /// Its own data directories, as its containers mount them.
@@ -664,6 +767,10 @@ pub struct Context {
     pub names: String,
     pub https_port: u16,
     pub entry_address: String,
+    /// The internal network.
+    pub network: String,
+    /// Where people reach this machine for meetings, if there are any.
+    pub meetings_address: Option<String>,
 }
 
 impl Manifest {
@@ -671,6 +778,17 @@ impl Manifest {
     pub fn default_answers(&self) -> Answers {
         let tier = Tier::ALL.into_iter().find(|t| t.name() == self.tier);
         Answers::of(tier.unwrap_or(Tier::Base))
+    }
+
+    /// Answers that leave no placeholder without a value, to check with.
+    fn full_answers(&self) -> Answers {
+        let mut a = self.default_answers();
+        if a.home.is_none() {
+            // An address kept for examples, by RFC 5737.
+            let address = Ipv4Addr::new(192, 0, 2, 1);
+            a.meetings = Some(Meetings { address });
+        }
+        a
     }
 
     pub fn from_yaml(text: &str) -> Result<Manifest, String> {
@@ -710,6 +828,18 @@ impl Manifest {
         answers: &'a Answers,
     ) -> impl Iterator<Item = (&'a Service, &'a Container)> {
         self.containers().filter(|(s, _)| s.wanted(answers))
+    }
+
+    /// The ports the services the answers keep open on the machine beside
+    /// the entry's: the service, `tcp` or `udp`, and the number.
+    pub fn direct_ports<'a>(
+        &'a self,
+        answers: &'a Answers,
+    ) -> impl Iterator<Item = (&'a str, &'static str, u16)> {
+        self.wanted(answers).flat_map(|(s, c)| {
+            c.direct_ports()
+                .map(|(kind, port)| (s.name.as_str(), kind, port))
+        })
     }
 
     pub fn secret(&self, name: &str) -> Option<&Secret> {
@@ -764,6 +894,8 @@ impl Manifest {
             files_there: answers.home.as_ref().map(|h| h.folder_there().into()),
             names: self.names(answers).join(" "),
             https_port: answers.entry.https_port,
+            network: network.to_string(),
+            meetings_address: answers.meetings.as_ref().map(|m| m.address.to_string()),
             urls,
         }
     }
@@ -958,8 +1090,11 @@ impl Manifest {
             Some(_) => {}
         }
 
-        let ctx = self.context(&self.default_answers(), Subnet::DEFAULT);
+        let full = self.full_answers();
+        let ctx = self.context(&full, Subnet::DEFAULT);
         let mut used = BTreeSet::new();
+        let mut opened = BTreeSet::new();
+        let mut paths = BTreeSet::new();
         let mut hosts = BTreeSet::new();
         let mut clients = BTreeSet::new();
         let mut databases = BTreeSet::new();
@@ -1072,6 +1207,57 @@ impl Manifest {
                     )));
                 }
             }
+            if let Some(d) = &c.direct {
+                let known = |p: &String| c.ports.get(p).is_some_and(|n| *n >= 1024);
+                let all = || d.tcp.iter().chain(&d.udp);
+                let apart = c.role.is_none() && c.kind == Kind::Service && !d.why.trim().is_empty();
+                if !apart || all().next().is_none() || !all().all(known) {
+                    e.push(at(
+                        "what is reached without the entry is a service of its own, says why, and names ports of its own from 1024 on"
+                            .into(),
+                    ));
+                } else {
+                    for port in c.direct_ports() {
+                        if !opened.insert(port) {
+                            e.push(at(format!(
+                                "opens {} {}, which another does",
+                                port.0, port.1
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(b) = &c.beneath {
+                let mut routed = self
+                    .containers()
+                    .filter_map(|(o, x)| Some((o, x.route.as_ref()?)));
+                let over = routed.find(|(_, r)| r.host == b.host);
+                // Behind forward_auth it would be let past the check.
+                if !over.is_some_and(|(o, r)| !s.may_outlive(o) && r.login != Login::ForwardAuth) {
+                    e.push(at(format!(
+                        "is beneath {}, which is no route kept with it that answers for itself",
+                        b.host
+                    )));
+                }
+                let plain = |p: &str| {
+                    p.starts_with('/') && !p.ends_with('/') && url_chars(p) && !p.contains('*')
+                };
+                if !plain(&b.path) || !plain(&b.asked) || !under(&b.asked, &b.path) {
+                    e.push(at(format!(
+                        "beneath: {:?} and {:?} are not a plain path and one within it",
+                        b.path, b.asked
+                    )));
+                }
+                if !c.ports.contains_key(&b.port) || c.kind != Kind::Service {
+                    e.push(at(format!(
+                        "beneath: {} is no port of what runs all the time",
+                        b.port
+                    )));
+                }
+                if !paths.insert((b.host.as_str(), b.path.as_str())) {
+                    e.push(at(format!("beneath: {}{} is used twice", b.host, b.path)));
+                }
+            }
             if let Some(out) = &c.from_outside {
                 if c.role != Some(Role::Gateway) || !c.ports.contains_key(&out.port) {
                     e.push(at(
@@ -1138,7 +1324,10 @@ impl Manifest {
             }
             let of_client = c.oidc.iter().flat_map(|o| [&o.id_env, &o.secret_env]);
             let mut vars = BTreeSet::new();
-            for var in c.env.keys().chain(c.secret_env.keys()).chain(of_client) {
+            let some = c.settings.iter();
+            let some = some.flat_map(|s| s.env.keys().chain(s.secret_env.keys()));
+            let always = c.env.keys().chain(c.secret_env.keys());
+            for var in always.chain(some).chain(of_client) {
                 if !vars.insert(var) {
                     e.push(at(format!("{var} is set twice")));
                 }
@@ -1397,7 +1586,7 @@ impl Manifest {
     /// one.
     fn site_faults(&self, c: &Container, site: &Site) -> Vec<String> {
         let mut e = Vec::new();
-        let ctx = self.context(&self.default_answers(), Subnet::DEFAULT);
+        let ctx = self.context(&self.full_answers(), Subnet::DEFAULT);
         let kept = |path: &str| {
             let mut data = c.mounts.iter().filter(|m| m.data.is_some());
             normal_absolute(path) && url_chars(path) && data.any(|m| under(path, &m.at))
@@ -1530,11 +1719,17 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
             let none = || format!("{{{{{name}}}}}: there is no login to name");
             value.clone().ok_or_else(none)
         };
+        let answered = |value: &Option<String>| {
+            let none = || format!("{{{{{name}}}}}: the answers do not say");
+            value.clone().ok_or_else(none)
+        };
         let value = match name.split_once(':') {
             None if name == "domain" => ctx.domain.clone(),
             None if name == "issuer" => of_login(&ctx.issuer)?,
             None if name == "login_internal" => of_login(&ctx.login_internal)?,
             None if name == "entry_address" => ctx.entry_address.clone(),
+            None if name == "network" => ctx.network.clone(),
+            None if name == "meetings_address" => answered(&ctx.meetings_address)?,
             None if name == "names" => ctx.names.clone(),
             None if name == "https_port" => ctx.https_port.to_string(),
             None if name == "files_user" => ctx
@@ -1747,6 +1942,97 @@ mod tests {
         fails(
             |m| c(m, "grafana").depends_on.push("onlyoffice".into()),
             "which the answers may leave out",
+        );
+    }
+
+    #[test]
+    fn what_is_reached_without_the_entry_stands_by_itself_and_says_why() {
+        const FAULT: &str = "what is reached without the entry is a service of its own";
+        fn direct(m: &mut Manifest) -> &mut Direct {
+            c(m, "livekit").direct.as_mut().unwrap()
+        }
+        fails(|m| direct(m).why = " ".into(), FAULT);
+        fails(|m| direct(m).udp = vec!["pictures".into()], FAULT);
+        fails(
+            |m| (direct(m).tcp, direct(m).udp) = Default::default(),
+            FAULT,
+        );
+        fails(
+            |m| c(m, "livekit").ports.extend([("media".into(), 443)]),
+            FAULT,
+        );
+        // Nothing the others lean on is opened so.
+        fails(
+            |m| c(m, "postgres").direct = c(m, "livekit").direct.clone(),
+            FAULT,
+        );
+        fails(
+            |m| {
+                let (direct, ports) = (
+                    c(m, "livekit").direct.clone(),
+                    c(m, "livekit").ports.clone(),
+                );
+                c(m, "meilisearch").direct = direct;
+                c(m, "meilisearch").ports.extend(ports);
+            },
+            "opens tcp 7881, which another does",
+        );
+    }
+
+    #[test]
+    fn a_path_of_another_route_is_plain_and_the_route_is_there() {
+        fn beneath(m: &mut Manifest) -> &mut Beneath {
+            c(m, "livekit").beneath.as_mut().unwrap()
+        }
+        fails(|m| beneath(m).host = "meet".into(), "is beneath meet");
+        // Its service may be left out while this one stays.
+        fails(|m| beneath(m).host = "office".into(), "is beneath office");
+        // The entry asks there who it is, and would not ask here.
+        fails(|m| beneath(m).host = "objects".into(), "is beneath objects");
+        for path in ["rtc", "/", "/rtc/", "/rtc/*", "/rtc {", ""] {
+            fails(|m| beneath(m).path = path.into(), "are not a plain path");
+        }
+        fails(
+            |m| beneath(m).asked = "/rtcx".into(),
+            "are not a plain path",
+        );
+        fails(
+            |m| beneath(m).port = "http".into(),
+            "beneath: http is no port",
+        );
+        fails(
+            |m| {
+                let same = c(m, "livekit").beneath.clone();
+                c(m, "bookstack").beneath = same;
+                let ports = c(m, "livekit").ports.clone();
+                c(m, "bookstack").ports.extend(ports);
+            },
+            "beneath: login/rtc is used twice",
+        );
+    }
+
+    #[test]
+    fn a_setting_for_some_answers_is_checked_like_the_others() {
+        fails(
+            |m| {
+                let twice = ("LAIR_LISTEN".to_string(), "x".to_string());
+                c(m, "lair").settings[0].env.extend([twice]);
+            },
+            "LAIR_LISTEN is set twice",
+        );
+        fails(
+            |m| {
+                let unknown = ("X".to_string(), "nobodys-secret".to_string());
+                c(m, "lair").settings[0].secret_env.extend([unknown]);
+            },
+            "secret nobodys-secret is not in the secrets list",
+        );
+        fails(
+            |m| {
+                let unknown = ("X".to_string(), "{{meeting}}".to_string());
+                c(m, "lair").settings[0].env.extend([unknown]);
+            },
+            "unknown placeholder {{meeting}}",
         );
     }
 
@@ -2320,13 +2606,14 @@ mod tests {
                 .map(|s| s.name.clone())
                 .collect()
         };
-        for optional in ["office", "gateway", "search"] {
+        for optional in ["office", "gateway", "meetings", "search"] {
             assert!(!names(&a).contains(&optional.to_string()), "{optional}");
         }
         a.office = true;
+        a.meetings = m.full_answers().meetings;
         a.model_provider = Provider::Kimi;
         a.search = true;
-        for optional in ["office", "gateway", "search"] {
+        for optional in ["office", "gateway", "meetings", "search"] {
             assert!(names(&a).contains(&optional.to_string()), "{optional}");
         }
     }

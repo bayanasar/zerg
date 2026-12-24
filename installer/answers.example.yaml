@@ -9,6 +9,7 @@ data_dir: /srv/zerg
 backup_dir: /srv/zerg-backup
 model_provider: none
 office: false
+meetings: { address: 192.168.1.10 }
 windows_landing: auto
 images:
   lair: registry.example.com/lair:1.0

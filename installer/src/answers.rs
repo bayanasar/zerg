@@ -43,6 +43,10 @@ pub struct Answers {
     /// Online co-editing of Office documents. Off unless asked for: no
     /// service of the base tier opens documents in it yet.
     pub office: bool,
+    /// Calls and meetings (LiveKit). Off unless asked for: its picture and
+    /// sound come in by ports of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meetings: Option<Meetings>,
     /// Full-text search (Meilisearch). Off unless the file says
     /// `search: true`; not asked by setup, since no service of the base
     /// tier searches with it yet.
@@ -80,6 +84,15 @@ pub struct FirstAdmin {
     /// `name@domain`. Everyone's address is in the same domain, until the
     /// administrators add another.
     pub address: String,
+}
+
+/// What meetings need to know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meetings {
+    /// Where people's computers reach this machine: picture and sound go
+    /// there straight, and not by a name through the entry.
+    pub address: Ipv4Addr,
 }
 
 /// A household, and where its files are.
@@ -290,6 +303,7 @@ impl Default for Answers {
             backup_dir: "/srv/zerg-backup".into(),
             model_provider: Provider::None,
             office: false,
+            meetings: None,
             search: false,
             windows_landing: Landing::Auto,
             license_file: None,
@@ -382,6 +396,7 @@ impl Answers {
             }
         }
         self.check_home()?;
+        self.check_company()?;
         for (container, image) in &self.images {
             if !valid_image(image) {
                 return Err(format!(
@@ -422,6 +437,23 @@ impl Answers {
         }
         if e.http_port == 0 || e.https_port == 0 || e.http_port == e.https_port {
             return Err("answers: entry's http_port and https_port must be two ports".into());
+        }
+        Ok(())
+    }
+
+    /// What only a company answers.
+    fn check_company(&self) -> Result<(), String> {
+        if self.home.is_some() && self.meetings.is_some() {
+            return Err("answers: `meetings` is for tier base alone".into());
+        }
+        if let Some(Meetings { address: at }) = &self.meetings {
+            // Only this machine reaches what is at a loopback address.
+            let nowhere = at.is_unspecified() || at.is_multicast() || at.is_broadcast();
+            if nowhere || (at.is_loopback() && !self.entry.loopback()) {
+                return Err(format!(
+                    "answers: meetings: {at} is no address people's computers reach this machine at"
+                ));
+            }
         }
         Ok(())
     }
@@ -647,6 +679,8 @@ pub struct Asking {
     pub taken: Vec<u16>,
     /// The container whose image only the person can name, if there is one.
     pub image_of: Option<String>,
+    /// Where others most likely reach this machine.
+    pub address: Option<Ipv4Addr>,
 }
 
 /// Asks which edition it is to be.
@@ -956,6 +990,30 @@ pub fn ask(
         if d.office { "yes" } else { "no" },
         yes_no,
     )?;
+    // Someone who answers for the first time is offered them.
+    let wanted = d.meetings.is_some() || d.first_admin.is_none();
+    let meetings = ask_until(
+        input,
+        output,
+        "Calls and meetings: yes or no",
+        if wanted { "yes" } else { "no" },
+        yes_no,
+    )?;
+    a.meetings = match meetings {
+        false => None,
+        true => {
+            let known = d.meetings.as_ref().map(|m| m.address).or(about.address);
+            Some(Meetings {
+                address: ask_until(
+                    input,
+                    output,
+                    "The address of this machine that people's computers reach, for picture and sound",
+                    &known.map(|a| a.to_string()).unwrap_or_default(),
+                    |s| s.parse().map_err(|_| "an IPv4 address, like 192.168.1.10"),
+                )?,
+            })
+        }
+    };
     if about.windows {
         a.windows_landing = ask_until(
             input,
@@ -1189,12 +1247,12 @@ mod tests {
     /// The answers to give, one a line, to every question setup asks on
     /// Linux with ports 80 and 443 free.
     fn lines(portal: &str, data: &str, provider: &str, office: &str) -> String {
-        format!("{portal}\nAcme\nWang Fang\n\n{data}\n\n{provider}\n{office}\n\n")
+        format!("{portal}\nAcme\nWang Fang\n\n{data}\n\n{provider}\n{office}\nno\n\n")
     }
 
     /// The same, with `ports` before the last question, the licence.
     fn with_ports(ports: &[&str]) -> String {
-        format!("\nAcme\nWang Fang\n\n\n\n\n\n{}\n\n", ports.join("\n"))
+        format!("\nAcme\nWang Fang\n\n\n\n\n\nno\n{}\n\n", ports.join("\n"))
     }
 
     fn asked(input: &str, about: &Asking, before: Answers) -> (Answers, String) {
@@ -1229,7 +1287,7 @@ mod tests {
 
     #[test]
     fn a_name_is_not_left_out() {
-        let input = "\n\n\nAcme\n\nWang Fang\n\n\n\n\n\n\n";
+        let input = "\n\n\nAcme\n\nWang Fang\n\n\n\n\n\nno\n\n";
         let (a, out) = asked(input, &Asking::default(), Answers::default());
         assert_eq!(a.organisation.as_deref(), Some("Acme"));
         assert_eq!(out.matches("that must be 1 to 100 characters").count(), 3);
@@ -1237,7 +1295,8 @@ mod tests {
 
     #[test]
     fn the_first_administrators_address_follows_the_portal_and_is_checked() {
-        let input = "Portal.Acme.com\nAcme\nWang Fang\nwang fang\nWang.Fang@Acme.com\n\n\n\n\n\n";
+        let input =
+            "Portal.Acme.com\nAcme\nWang Fang\nwang fang\nWang.Fang@Acme.com\n\n\n\n\nno\n\n";
         let (a, out) = asked(input, &Asking::default(), Answers::default());
         assert!(out.contains("[admin@portal.acme.com]"), "{out}");
         assert!(
@@ -1330,7 +1389,8 @@ mod tests {
             image_of: Some("lair".into()),
             ..Asking::default()
         };
-        let input = "\nAcme\nWang Fang\n\n\n\n\n\nlair:latest\nregistry.acme.com:5000/lair:1.0\n\n";
+        let input =
+            "\nAcme\nWang Fang\n\n\n\n\n\nno\nlair:latest\nregistry.acme.com:5000/lair:1.0\n\n";
         let (a, out) = asked(input, &about, Answers::default());
         assert_eq!(a.images["lair"], "registry.acme.com:5000/lair:1.0");
         assert!(
@@ -1369,7 +1429,7 @@ mod tests {
             &Asking::default(),
             Answers::default(),
         );
-        let (again, out) = asked(&"\n".repeat(9), &Asking::default(), first.clone());
+        let (again, out) = asked(&"\n".repeat(10), &Asking::default(), first.clone());
         assert_eq!(again, first);
         for kept in [
             "[portal.acme.com]",
@@ -1381,6 +1441,64 @@ mod tests {
         ] {
             assert!(out.contains(kept), "{kept} not in {out}");
         }
+    }
+
+    #[test]
+    fn meetings_are_offered_to_who_answers_first_and_ask_where_people_reach_them() {
+        let about = Asking {
+            address: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            ..Asking::default()
+        };
+        let to_office = "\nAcme\nWang Fang\n\n\n\n\n\n";
+        // Twice what was offered: yes, and this machine's own address.
+        let (a, out) = asked(&format!("{to_office}\n\n\n"), &about, Answers::default());
+        let at = |s: &str| Meetings {
+            address: s.parse().unwrap(),
+        };
+        assert_eq!(a.meetings, Some(at("192.168.1.10")), "{out}");
+        assert!(a.check().is_ok());
+
+        // Not known, and not taken when it is no address.
+        let input = format!("{to_office}\n\nserver.acme.com\n10.0.0.7\n\n");
+        let (a, out) = asked(&input, &Asking::default(), Answers::default());
+        assert_eq!(a.meetings, Some(at("10.0.0.7")), "{out}");
+        // Another run keeps it, whatever the machine has by now.
+        let (again, _) = asked(&"\n".repeat(11), &about, a.clone());
+        assert_eq!(again.meetings, a.meetings);
+
+        // Who has an install without them is not given them by an empty line.
+        let (first, _) = asked(&lines("", "", "", ""), &about, Answers::default());
+        let (again, _) = asked(&"\n".repeat(10), &about, first);
+        assert_eq!(again.meetings, None);
+    }
+
+    #[test]
+    fn what_a_company_answers_is_checked_and_no_homes() {
+        let with = |yaml: &str| {
+            let plain = Answers::default().to_yaml();
+            Answers::from_yaml(&format!("{plain}{yaml}"))
+        };
+        assert!(with("meetings: { address: 192.168.1.10 }").is_ok());
+        for bad in [
+            "meetings: { address: 0.0.0.0 }",
+            "meetings: { address: 224.0.0.1 }",
+            "meetings: { address: 255.255.255.255 }",
+            // Others would be told to look for it on their own computer.
+            "meetings: { address: 127.0.0.1 }",
+            "meetings: { address: meet.acme.com }",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        // A trial that only this machine reaches is another matter.
+        let a = with("meetings: { address: 127.0.0.1 }\nentry: { bind: 127.0.0.1, http_port: 18080, https_port: 18443 }");
+        assert!(a.is_ok(), "{a:?}");
+
+        let mut home = Answers::of(Tier::Home);
+        assert!(home.check().is_ok());
+        home.meetings = Some(Meetings {
+            address: Ipv4Addr::new(10, 0, 0, 7),
+        });
+        assert!(home.check().unwrap_err().contains("tier base alone"));
     }
 
     #[test]

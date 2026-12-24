@@ -16,6 +16,8 @@
 #   {{issuer}}          the login, as browsers reach it; its tokens name it so
 #   {{login_internal}}  the login, as other containers reach it, over HTTP
 #   {{entry_address}}   the entry's own address on the internal network
+#   {{network}}         the internal network, as 172.31.250.0/24
+#   {{meetings_address}}  where people's computers reach this machine
 #
 # People sign in once, at the login. A container with `oidc` is a client of
 # it: `zerg apply` registers it there, and gives the container the id and
@@ -56,6 +58,7 @@ secrets:
   - { name: wiki-db-password, format: alnum, length: 32 }
   - { name: wiki-db-root-password, format: alnum, length: 32 }
   - { name: office-jwt-secret, format: alnum, length: 32 }
+  - { name: meetings-secret, format: alnum, length: 48 }
   - { name: search-master-key, format: alnum, length: 32 }
   - { name: grafana-admin-password, format: alnum, length: 24 }
   - { name: grafana-db-password, format: alnum, length: 32 }
@@ -197,7 +200,21 @@ services:
         memory: 1g
         ports: { http: 8640 }
         user: "8640:8640"
-        entrypoint: [lair]
+        # The key it shares with the meetings' node is a file, and only in
+        # memory: it is made each time from what the installer drew.
+        entrypoint:
+          - sh
+          - -c
+          - |
+            set -eu
+            if [ -n "${LAIR_MEET_KEY_FILE:-}" ]; then
+              umask 077
+              printf 'lair: %s\n' "$ZERG_MEETINGS_SECRET" > "$LAIR_MEET_KEY_FILE"
+              unset ZERG_MEETINGS_SECRET
+              umask 022
+            fi
+            exec lair "$@"
+          - lair
         command: [serve]
         env:
           LAIR_LISTEN: 0.0.0.0:8640
@@ -213,6 +230,14 @@ services:
           LAIR_BEHIND_PROXY: "{{entry_address}}"
         secret_env:
           PGPASSWORD: login-db-password
+        settings:
+          - when: meetings
+            env:
+              LAIR_MEET_NODE: http://livekit:7880
+              LAIR_MEET_KEY_FILE: /run/zerg/meet.key
+            secret_env:
+              ZERG_MEETINGS_SECRET: meetings-secret
+        tmpfs: ["/run/zerg:mode=0700,uid=8640,gid=8640"]
         database: { name: lair, password: login-db-password }
         mounts:
           - { data: lair, at: /var/lib/lair, owner: "8640:8640" }
@@ -666,6 +691,74 @@ services:
         health:
           test: [sh, -c, "[ \"$(curl -fs http://127.0.0.1/healthcheck)\" = true ]"]
           start_period: 120s
+
+  # -------------------------------------------------------------- meetings
+  # What people say and show in a call goes through here. Who may be in one is
+  # the login's to say: it makes each room, signs each ticket with the key the
+  # two share, and takes people out. The entry sends `/rtc` of the login's
+  # address here and nothing else: `/twirp`, by which the node is told what to
+  # do, answers to that key, and only inside.
+  - name: meetings
+    component: LiveKit
+    when: meetings
+    containers:
+      - name: livekit
+        image: docker.io/livekit/livekit-server
+        tag: v1.14.1
+        digest: null
+        licence: Apache-2.0
+        memory: 2g
+        user: "7880:7880"
+        ports: { signals: 7880, media-tcp: 7881, media: 7882 }
+        direct:
+          udp: [media]
+          # For who is where UDP is not let out.
+          tcp: [media-tcp]
+          why: picture and sound do not go over HTTP
+        files:
+          node.yaml: |
+            port: 7880
+            rtc:
+              tcp_port: 7881
+              udp_port: 7882
+              # It is on two networks. If it offered both, picture and sound
+              # could leave by the one that leads nowhere.
+              ips:
+                excludes: ["{{network}}"]
+              # Browsers are told whom to ask for their own address, which no
+              # one here needs. Unless it is said, that is Google.
+              stun_servers: ["{{meetings_address}}:7882"]
+            room:
+              # Only the login makes a room: one that is over is not made
+              # again by a ticket.
+              auto_create: false
+            token_revocation:
+              # Whoever is taken out stays out.
+              enabled: true
+        entrypoint:
+          - sh
+          - -c
+          - |
+            set -eu
+            umask 077
+            printf 'lair: %s\n' "$ZERG_MEETINGS_SECRET" > /run/zerg/meet.key
+            unset ZERG_MEETINGS_SECRET
+            exec /livekit-server --config /zerg/node.yaml --key-file /run/zerg/meet.key "$@"
+          - livekit
+        command: [--node-ip, "{{meetings_address}}"]
+        secret_env:
+          ZERG_MEETINGS_SECRET: meetings-secret
+        tmpfs: ["/run/zerg:mode=0700,uid=7880,gid=7880"]
+        mounts:
+          - { file: node.yaml, at: /zerg/node.yaml }
+        beneath:
+          host: login
+          path: /rtc
+          port: signals
+          asked: /rtc/validate
+          answers: 401
+        health:
+          test: [wget, -q, -O, /dev/null, "http://127.0.0.1:7880/"]
 
   # --------------------------------------------------------------- gateway
   - name: gateway

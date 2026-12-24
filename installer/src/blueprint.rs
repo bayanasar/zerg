@@ -47,6 +47,18 @@ pub struct Blueprint {
     pub backup: String,
     pub entry: Entry,
     pub routes: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beneath: Vec<Beneath>,
+}
+
+/// A path of a route that another service has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beneath {
+    pub service: String,
+    pub container: String,
+    /// What is asked of it, and the status it answers with.
+    pub url: String,
+    pub answers: u16,
 }
 
 /// Where the machine lets people in.
@@ -137,6 +149,18 @@ impl Blueprint {
                     console: false,
                     login: false,
                 }))
+                .collect(),
+            beneath: m
+                .wanted(a)
+                .filter_map(|(s, c)| {
+                    let b = c.beneath.as_ref()?;
+                    Some(Beneath {
+                        service: s.name.clone(),
+                        container: c.name.clone(),
+                        url: format!("{}{}", a.public_url(&b.host), b.asked),
+                        answers: b.answers,
+                    })
+                })
                 .collect(),
         })
     }

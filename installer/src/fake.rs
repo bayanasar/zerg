@@ -652,6 +652,9 @@ impl Entry {
             (format!("{start}/ca.crt"), page(200, None, CA)),
             (a.public_url_of(&a.portal_domain), page(200, None, "<html>")),
         ]);
+        for x in &b.beneath {
+            pages.insert(x.url.clone(), page(x.answers, None, ""));
+        }
         for r in &b.routes {
             let url = &r.url;
             let sign_in = format!("{url}/login");

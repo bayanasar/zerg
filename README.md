@@ -21,6 +21,7 @@ account:
 | backup | restic, once a day | |
 | gateway | Higress, if a model provider is chosen | `gateway.<domain>`, administrators only |
 | office | ONLYOFFICE Docs, only if asked for | `office.<domain>` |
+| meetings | LiveKit, which picture and sound of calls go through, only if asked for | beneath `login.<domain>`, and two ports of its own |
 | search | Meilisearch, only if asked for | inside only |
 
 What each runs, at which exact version, is in `stack/base.yaml`; its licence,
@@ -103,6 +104,8 @@ What it asks:
   backups go;
 - which model provider the gateway uses, if any, and whether you want online
   Office editing;
+- whether you want calls and meetings, and then the address at which people's
+  computers reach this machine;
 - the login's image, if `zerg` was built from source;
 - another port, if a program on the machine already uses 80 or 443;
 - a **recovery passphrase** for the backups. It is kept nowhere on the
@@ -131,6 +134,20 @@ If something fails, `zerg` says what, shows the last the service said, and,
 where it knows, what to do. `zerg apply` then goes on from there. It can be
 run at any time: it does what is not done yet, and when there is nothing to
 do it changes nothing.
+
+### Calls and meetings
+
+Picture and sound do not go through the entry, as pages do: each person's
+computer sends them straight to the machine, to UDP 7882, or to TCP 7881 where
+UDP is not let out. If a firewall stands between, open both; `zerg plan`
+names them. They go to an address and not to a name, the one you gave in
+setup. When the machine gets another one, or people are to come in from
+elsewhere, run `zerg setup` again and give the address they reach it at.
+
+Who may be in a call is the login's to say. It makes each room, lets each
+person in for that room only, and whoever is taken out does not come back with
+what let them in before. The computers ask nobody outside your network for
+anything.
 
 ### Letting people in
 
@@ -286,6 +303,7 @@ it that are not Zerg's, and not the empty place where a disk is not connected.
 |---|---|
 | `entry: {bind, http_port, https_port}` | the address and ports the entry listens on; `0.0.0.0`, 80 and 443 |
 | `search: true` | runs Meilisearch, for services of your own |
+| `meetings: {address}` | runs LiveKit for calls and meetings; the IPv4 address people's computers reach this machine at |
 | `images: {<container>: <image>}` | takes an image from elsewhere, as from a registry of your own |
 | `project: <name>` | the name of the install in Docker, `zerg`; another one lets a second install stand on the machine |
 
@@ -457,6 +475,8 @@ database's password in `PGPASSWORD`, and one directory of its own,
 - A home that is only used at home has a certificate authority of its own,
   as a company has. Some phones say at every start that the network may be
   watched, because someone added one.
+- People reach meetings at one IPv4 address: either from inside your network
+  or from outside it, unless your router leads the outside one back in.
 - The gateway, office editing and search run, and no service of the base tier
   uses them yet. The model provider's key is entered in the gateway's
   console.

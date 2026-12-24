@@ -66,6 +66,9 @@ pub struct Changes {
     /// Ports opened in the machine's firewall: the entry's, unless it
     /// listens on a loopback address only.
     pub firewall_open_tcp: Vec<u16>,
+    /// The same for UDP, where a service has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub firewall_open_udp: Vec<u16>,
     /// Whether a licence file was given. Its path and contents are not shown.
     pub license: bool,
 }
@@ -241,6 +244,26 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
         }
     }
 
+    for (service, kind, port) in manifest.direct_ports(answers) {
+        // Which UDP ports are taken is not read.
+        if kind == "tcp" && entry_ports.contains(&port) {
+            add(
+                Level::Blocker,
+                "ports",
+                format!("the entry and {service} would both have TCP {port}: give the entry another port"),
+            );
+        } else if kind == "tcp" && facts.listening_tcp.contains(&port) {
+            add(
+                Level::Blocker,
+                "ports",
+                format!(
+                    "another program uses TCP {port}, which {service} need: stop that program, \
+                     or run `zerg setup` again and leave {service} out"
+                ),
+            );
+        }
+    }
+
     // Containers. A Linux made for the install (a Hyper-V virtual machine,
     // or WSL2 set up from Windows) has none yet, whatever Windows has.
     let mut packages = Vec::new();
@@ -384,6 +407,19 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
     directories.dedup();
 
     let findings: Vec<Finding> = findings.into_iter().collect();
+    let direct = |of: &str| -> Vec<u16> {
+        let all = manifest.direct_ports(answers);
+        all.filter(|(_, kind, _)| *kind == of)
+            .map(|(_, _, port)| port)
+            .collect()
+    };
+    let (open_tcp, open_udp) = match answers.entry.loopback() {
+        true => (Vec::new(), Vec::new()),
+        false => (
+            [entry_ports.to_vec(), direct("tcp")].concat(),
+            direct("udp"),
+        ),
+    };
     Ok(Plan {
         version: PLAN_VERSION,
         tier: tier.clone(),
@@ -401,11 +437,8 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
             packages,
             directories,
             services,
-            firewall_open_tcp: if answers.entry.loopback() {
-                Vec::new()
-            } else {
-                entry_ports.to_vec()
-            },
+            firewall_open_tcp: open_tcp,
+            firewall_open_udp: open_udp,
             license: answers.license_file.is_some(),
         },
     })
@@ -716,14 +749,17 @@ impl Plan {
         let dirs = self.changes.directories.len();
         s += &match self.changes.firewall_open_tcp.as_slice() {
             [] => format!("Would open no port in the firewall and make {dirs} directories.\n"),
-            ports => format!(
-                "Would open TCP {} and make {dirs} directories.\n",
-                ports
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            tcp => {
+                let list = |p: &[u16]| p.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                let udp = match self.changes.firewall_open_udp.as_slice() {
+                    [] => String::new(),
+                    udp => format!(" and UDP {}", list(udp)),
+                };
+                format!(
+                    "Would open TCP {}{udp}, and make {dirs} directories.\n",
+                    list(tcp)
+                )
+            }
         };
         s
     }
@@ -1109,6 +1145,43 @@ pub(crate) mod tests {
         assert!(!p.summary().contains("TCP  and"));
         f.listening_tcp.push(18443);
         assert!(!plan(&f, &a).unwrap().ready);
+    }
+
+    #[test]
+    fn meetings_need_ports_of_their_own() {
+        let mut a = answers();
+        a.meetings = Some(answers::Meetings {
+            address: "192.168.1.10".parse().unwrap(),
+        });
+        let mut f = linux();
+        let p = plan(&f, &a).unwrap();
+        assert!(p.ready);
+        assert_eq!(p.changes.firewall_open_tcp, [80, 443, 7881]);
+        assert_eq!(p.changes.firewall_open_udp, [7882]);
+        let said = p.summary();
+        assert!(
+            said.contains("TCP 80, 443, 7881 and UDP 7882, and"),
+            "{said}"
+        );
+
+        f.listening_tcp.push(7881);
+        let p = plan(&f, &a).unwrap();
+        assert!(!p.ready);
+        let said = p.concerns();
+        assert!(said.contains("TCP 7881, which meetings need"), "{said}");
+        f.listening_tcp.pop();
+        a.entry.https_port = 7881;
+        let p = plan(&f, &a).unwrap();
+        assert!(!p.ready);
+        assert!(p.concerns().contains("would both have TCP 7881"));
+        a.entry.https_port = 443;
+        f.listening_tcp.push(7881);
+        // Without them it is nobody's business who has it.
+        a.meetings = None;
+        let p = plan(&f, &a).unwrap();
+        assert!(p.ready);
+        assert!(p.changes.firewall_open_udp.is_empty());
+        assert!(!p.to_yaml().contains("udp"));
     }
 
     #[test]
