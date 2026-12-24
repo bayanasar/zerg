@@ -18,6 +18,7 @@
 #   {{entry_address}}   the entry's own address on the internal network
 #   {{network}}         the internal network, as 172.31.250.0/24
 #   {{meetings_address}}  where people's computers reach this machine
+#   {{models_at}}, {{files_gib}}  as answered
 #
 # People sign in once, at the login. A container with `oidc` is a client of
 # it: `zerg apply` registers it there, and gives the container the id and
@@ -237,6 +238,16 @@ services:
               LAIR_MEET_KEY_FILE: /run/zerg/meet.key
             secret_env:
               ZERG_MEETINGS_SECRET: meetings-secret
+          # An administrator of the login says which model it asks, and it may
+          # ask whatever is on these machines: so each is named, and no
+          # network.
+          - when: models_inside
+            env:
+              LAIR_INSIDE_NETS: "{{models_at}}"
+          # There is one organisation, so this is the most there is in all.
+          - when: files_limit
+            env:
+              LAIR_TENANT_FILES_GIB: "{{files_gib}}"
         tmpfs: ["/run/zerg:mode=0700,uid=8640,gid=8640"]
         database: { name: lair, password: login-db-password }
         mounts:

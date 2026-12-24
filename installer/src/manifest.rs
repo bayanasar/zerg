@@ -9,7 +9,7 @@
 //! [`Manifest::validate`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +124,10 @@ pub enum When {
     Search,
     /// Only if `meetings` is answered.
     Meetings,
+    /// Only if a machine with a model is named in the own network.
+    ModelsInside,
+    /// Only if a most is set for what is kept in files.
+    FilesLimit,
     /// Only if the certificates are the install's own.
     OwnCertificates,
     /// Only if whoever has one of its names answers for it by itself.
@@ -142,6 +146,8 @@ impl When {
             When::ModelProvider => answers.model_provider != Provider::None,
             When::Search => answers.search,
             When::Meetings => answers.meetings.is_some(),
+            When::ModelsInside => !answers.models_at.is_empty(),
+            When::FilesLimit => answers.files_gib.is_some(),
             When::OwnCertificates => answers.own_certificates(),
             When::LocalNames => answers.local_names(),
             When::FilesHere => answers.files_here(),
@@ -771,6 +777,9 @@ pub struct Context {
     pub network: String,
     /// Where people reach this machine for meetings, if there are any.
     pub meetings_address: Option<String>,
+    /// The machines with a model, with a comma between each two.
+    pub models_at: Option<String>,
+    pub files_gib: Option<String>,
 }
 
 impl Manifest {
@@ -784,9 +793,11 @@ impl Manifest {
     fn full_answers(&self) -> Answers {
         let mut a = self.default_answers();
         if a.home.is_none() {
-            // An address kept for examples, by RFC 5737.
-            let address = Ipv4Addr::new(192, 0, 2, 1);
-            a.meetings = Some(Meetings { address });
+            // Addresses kept for examples, by RFC 5737.
+            let of = |last| Ipv4Addr::new(192, 0, 2, last);
+            a.meetings = Some(Meetings { address: of(1) });
+            a.models_at = vec![of(2).into()];
+            a.files_gib = Some(100);
         }
         a
     }
@@ -896,6 +907,11 @@ impl Manifest {
             https_port: answers.entry.https_port,
             network: network.to_string(),
             meetings_address: answers.meetings.as_ref().map(|m| m.address.to_string()),
+            models_at: (!answers.models_at.is_empty()).then(|| {
+                let all: Vec<String> = answers.models_at.iter().map(IpAddr::to_string).collect();
+                all.join(",")
+            }),
+            files_gib: answers.files_gib.map(|n| n.to_string()),
             urls,
         }
     }
@@ -1730,6 +1746,8 @@ pub fn expand(text: &str, ctx: &Context) -> Result<String, String> {
             None if name == "entry_address" => ctx.entry_address.clone(),
             None if name == "network" => ctx.network.clone(),
             None if name == "meetings_address" => answered(&ctx.meetings_address)?,
+            None if name == "models_at" => answered(&ctx.models_at)?,
+            None if name == "files_gib" => answered(&ctx.files_gib)?,
             None if name == "names" => ctx.names.clone(),
             None if name == "https_port" => ctx.https_port.to_string(),
             None if name == "files_user" => ctx

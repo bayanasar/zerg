@@ -304,6 +304,8 @@ it that are not Zerg's, and not the empty place where a disk is not connected.
 | `entry: {bind, http_port, https_port}` | the address and ports the entry listens on; `0.0.0.0`, 80 and 443 |
 | `search: true` | runs Meilisearch, for services of your own |
 | `meetings: {address}` | runs LiveKit for calls and meetings; the IPv4 address people's computers reach this machine at |
+| `models_at: [<address>, …]` | machines of your own network that have a language model. An administrator of the login chooses which model it asks; inside your network it may be on these machines only. Each is one address, and the login can ask whatever that machine serves |
+| `files_gib: <number>` | the most that mail, chat and documents keep in files, in GiB. Setup takes half of what is free on the disk the first time |
 | `images: {<container>: <image>}` | takes an image from elsewhere, as from a registry of your own |
 | `project: <name>` | the name of the install in Docker, `zerg`; another one lets a second install stand on the machine |
 

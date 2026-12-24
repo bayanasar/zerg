@@ -644,6 +644,15 @@ fn wsl2_missing(w: &crate::facts::Windows) -> String {
     }
 }
 
+/// How much of the disk that is to have the data mail, chat and documents may
+/// fill, in GiB: half of what is free, so that the databases, the wiki and
+/// the office have the other. None where the disk is not known. For a new
+/// install only: what one has already is not free.
+pub fn files_gib(facts: &Facts, data_dir: &str) -> Option<u32> {
+    let (_, free, _) = disk_for(facts, data_dir)?;
+    u32::try_from(free / 2 / GIB).ok().map(|n| n.max(1))
+}
+
 /// The mount point holding `path`, and the space free there: the longest
 /// mount point that is `path` or a parent of it.
 fn disk_for(facts: &Facts, path: &str) -> Option<(String, u64, String)> {
@@ -1182,6 +1191,20 @@ pub(crate) mod tests {
         assert!(p.ready);
         assert!(p.changes.firewall_open_udp.is_empty());
         assert!(!p.to_yaml().contains("udp"));
+    }
+
+    #[test]
+    fn files_get_half_of_what_is_free() {
+        let mut f = linux();
+        let (_, free, _) = disk_for(&f, "/srv/zerg").unwrap();
+        let half = files_gib(&f, "/srv/zerg").unwrap();
+        assert!(half > 1);
+        assert_eq!(u64::from(half), free / 2 / GIB);
+        // The least the login takes, which the plan has more to say of.
+        f.disks.values_mut().for_each(|d| d.available_bytes = 5);
+        assert_eq!(files_gib(&f, "/srv/zerg"), Some(1));
+        f.disks.clear();
+        assert_eq!(files_gib(&f, "/srv/zerg"), None);
     }
 
     #[test]

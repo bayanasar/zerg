@@ -293,6 +293,7 @@ pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<
     if before.home.is_none() {
         eprint!("{}", crate::facts_summary(&facts));
     }
+    let first = before.first_admin.is_none();
     let mut answers = answers::ask(
         &mut io::stdin().lock(),
         &mut io::stderr(),
@@ -310,6 +311,9 @@ pub fn setup(dir: &Path, tier: Option<Tier>, passphrase: &Passphrase) -> Result<
         if let Some(folder) = home.folder_here() {
             home.files_user = files::whose(Path::new(folder));
         }
+    }
+    if first && answers.home.is_none() && answers.files_gib.is_none() {
+        answers.files_gib = plan::files_gib(&facts, &answers.data_dir);
     }
     answers.check()?;
     if let Some(endpoint) = answers.model_provider.endpoint() {

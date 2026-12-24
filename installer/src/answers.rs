@@ -47,6 +47,15 @@ pub struct Answers {
     /// sound come in by ports of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meetings: Option<Meetings>,
+    /// Machines of the company's own network that have a language model: the
+    /// login may ask what an administrator names on them, and nothing else
+    /// that is inside. Not asked by setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models_at: Vec<IpAddr>,
+    /// The most that mail, chat and documents keep in files, in GiB. Setup
+    /// works it out from the disk; without it the login has its own limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_gib: Option<u32>,
     /// Full-text search (Meilisearch). Off unless the file says
     /// `search: true`; not asked by setup, since no service of the base
     /// tier searches with it yet.
@@ -304,6 +313,8 @@ impl Default for Answers {
             model_provider: Provider::None,
             office: false,
             meetings: None,
+            models_at: Vec::new(),
+            files_gib: None,
             search: false,
             windows_landing: Landing::Auto,
             license_file: None,
@@ -443,8 +454,11 @@ impl Answers {
 
     /// What only a company answers.
     fn check_company(&self) -> Result<(), String> {
-        if self.home.is_some() && self.meetings.is_some() {
-            return Err("answers: `meetings` is for tier base alone".into());
+        let asked = self.meetings.is_some() || !self.models_at.is_empty();
+        if self.home.is_some() && (asked || self.files_gib.is_some()) {
+            return Err(
+                "answers: `meetings`, `models_at` and `files_gib` are for tier base alone".into(),
+            );
         }
         if let Some(Meetings { address: at }) = &self.meetings {
             // Only this machine reaches what is at a loopback address.
@@ -454,6 +468,18 @@ impl Answers {
                     "answers: meetings: {at} is no address people's computers reach this machine at"
                 ));
             }
+        }
+        for at in &self.models_at {
+            if at.is_unspecified() || at.is_multicast() {
+                return Err(format!("answers: models_at: {at} is no machine's address"));
+            }
+        }
+        if self.files_gib.is_some_and(|n| !FILES_GIB.contains(&n)) {
+            return Err(format!(
+                "answers: files_gib must be from {} to {}",
+                FILES_GIB.start(),
+                FILES_GIB.end()
+            ));
         }
         Ok(())
     }
@@ -547,6 +573,9 @@ impl Answers {
         }
     }
 }
+
+/// What the login takes for the most it keeps in files.
+const FILES_GIB: std::ops::RangeInclusive<u32> = 1..=1 << 20;
 
 /// Holds nothing Compose would read as a separator or a variable.
 fn composable(p: &str) -> bool {
@@ -1478,7 +1507,13 @@ mod tests {
             let plain = Answers::default().to_yaml();
             Answers::from_yaml(&format!("{plain}{yaml}"))
         };
-        assert!(with("meetings: { address: 192.168.1.10 }").is_ok());
+        for ok in [
+            "meetings: { address: 192.168.1.10 }",
+            "models_at: [10.0.0.7, fd00::7]",
+            "files_gib: 500",
+        ] {
+            assert!(with(ok).is_ok(), "{ok}");
+        }
         for bad in [
             "meetings: { address: 0.0.0.0 }",
             "meetings: { address: 224.0.0.1 }",
@@ -1486,18 +1521,23 @@ mod tests {
             // Others would be told to look for it on their own computer.
             "meetings: { address: 127.0.0.1 }",
             "meetings: { address: meet.acme.com }",
+            "models_at: [0.0.0.0]",
+            // A machine, and not a network.
+            "models_at: [10.0.0.0/8]",
+            "files_gib: 0",
+            "files_gib: 1048577",
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
         // A trial that only this machine reaches is another matter.
-        let a = with("meetings: { address: 127.0.0.1 }\nentry: { bind: 127.0.0.1, http_port: 18080, https_port: 18443 }");
+        let mut a = with("meetings: { address: 127.0.0.1 }\nentry: { bind: 127.0.0.1, http_port: 18080, https_port: 18443 }");
         assert!(a.is_ok(), "{a:?}");
+        a = with("files_gib: 1");
+        assert!(a.is_ok());
 
         let mut home = Answers::of(Tier::Home);
         assert!(home.check().is_ok());
-        home.meetings = Some(Meetings {
-            address: Ipv4Addr::new(10, 0, 0, 7),
-        });
+        home.files_gib = Some(100);
         assert!(home.check().unwrap_err().contains("tier base alone"));
     }
 

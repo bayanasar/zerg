@@ -1569,7 +1569,9 @@ mod tests {
             let all = environment.as_mapping().unwrap().clone();
             let names = all.keys().map(|k| k.as_str().unwrap().to_string());
             names
-                .filter(|k| k.starts_with("LAIR_MEET"))
+                .filter(|k| {
+                    k.starts_with("LAIR_MEET") || k.ends_with("_NETS") || k.ends_with("GIB")
+                })
                 .collect::<Vec<_>>()
         };
         let secrets = |a: &Answers, name: &str| -> Option<String> {
@@ -1592,6 +1594,11 @@ mod tests {
         for other in ["lair-migrate", "lair-apply", "caddy"] {
             assert_eq!(secrets(&a, other), None, "{other}");
         }
+        a.models_at = vec!["10.0.0.7".parse().unwrap(), "fd00::7".parse().unwrap()];
+        a.files_gib = Some(250);
+        let login = of(&a, "lair");
+        assert_eq!(login["environment"]["LAIR_INSIDE_NETS"], "10.0.0.7,fd00::7");
+        assert_eq!(login["environment"]["LAIR_TENANT_FILES_GIB"], "250");
     }
 
     #[test]
