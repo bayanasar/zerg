@@ -6,6 +6,7 @@
 //! reads no clock, no environment and no file. Nothing in it is a secret.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
 
@@ -244,6 +245,23 @@ pub fn plan(facts: &Facts, answers: &Answers, manifest: &Manifest) -> Result<Pla
         }
     }
 
+    if let Some(m) = &answers.meetings {
+        // Behind a router the two are different, and right. `::` is every
+        // address of IPv6 and none of IPv4, which this one is.
+        let bind = answers.entry.bind.parse::<IpAddr>().ok();
+        let leads = [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V4(m.address)];
+        if let Some(on) = bind.filter(|on| !leads.contains(on)) {
+            add(
+                Level::Warning,
+                "ports",
+                format!(
+                    "meetings listen on {on} alone, and people are sent to {}: that works only \
+                     if a router leads the one to the other",
+                    m.address
+                ),
+            );
+        }
+    }
     for (service, kind, port) in manifest.direct_ports(answers) {
         // Which UDP ports are taken is not read.
         if kind == "tcp" && entry_ports.contains(&port) {
@@ -1191,6 +1209,25 @@ pub(crate) mod tests {
         assert!(p.ready);
         assert!(p.changes.firewall_open_udp.is_empty());
         assert!(!p.to_yaml().contains("udp"));
+    }
+
+    #[test]
+    fn meetings_at_another_address_than_the_entrys_are_pointed_out() {
+        let said = |bind: &str| {
+            let mut a = answers();
+            a.meetings = Some(answers::Meetings {
+                address: "192.168.1.10".parse().unwrap(),
+            });
+            a.entry.bind = bind.into();
+            let p = plan(&linux(), &a).unwrap();
+            assert!(p.ready, "{bind}");
+            p.concerns()
+                .contains("if a router leads the one to the other")
+        };
+        assert!(!said("0.0.0.0"));
+        assert!(!said("192.168.1.10"));
+        assert!(said("10.0.0.5"));
+        assert!(said("::"), "that is IPv6 alone");
     }
 
     #[test]
