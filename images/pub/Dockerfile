@@ -12,7 +12,7 @@ FROM scratch AS kuri-link
 ADD https://github.com/kuriyen/kuri-link.git#9517410e688ea594f163595fd232c14f96c3abfa /
 
 FROM scratch AS kuri-dot
-ADD https://github.com/kuriyen/kuri-dot.git#1c5c0d4b81fefbb448c59d3c4f633d9a4378c89c /
+ADD https://github.com/kuriyen/kuri-dot.git#4684d835d18585aa51b2e2d65a13f3cab80c8039 /
 
 FROM scratch AS kuri-pub
 ADD https://github.com/kuriyen/kuri-pub.git#db1c3ac8d285edcc5660ffbecf824ea360c8d8ff /

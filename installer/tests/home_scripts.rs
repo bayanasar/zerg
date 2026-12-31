@@ -18,13 +18,27 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// Says that it runs, and with what.
 const PROGRAM: &str = "#!/bin/sh\necho \"${0##*/} $*\" >> \"$T/log\"\n";
 
-/// Copies a database, or says that a copy is whole.
+/// Copies a database, or says that a copy is whole. As the real one, it does
+/// not open one that is locked, nor one that has a log if the log is gone,
+/// unless it is told that nobody writes to it.
 const SQLITE3: &str = r#"#!/bin/sh
 case $* in
   *quick_check*) if grep -q torn "$1"; then echo "a page is missing"; else echo ok; fi ;;
-  *.backup*) from=${1#file:}; to=${3#.backup }; cp "${from%%\?*}" "$to" ;;
+  *.backup*)
+    from=${1#file:}; from=${from%%\?*}
+    for to; do :; done
+    case $1 in
+      *immutable=1) 
+        if grep -q opened "$from"; then : > "$from-wal"; fi
+        if grep -q closed "$from"; then echo more >> "$from"; rm -f "$from-wal"; fi ;;
+      *) ! grep -q locked "$from" && { [ -e "$from-wal" ] || ! grep -q 'has a log' "$from"; } || exit 1 ;;
+    esac
+    cp "$from" "${to#.backup }" ;;
 esac
 "#;
+
+/// A database that has a log, as its nineteenth byte says.
+const WITH_LOG: &str = "SQLite format 3 ..\u{2} has a log";
 
 struct Home(PathBuf);
 
@@ -116,6 +130,7 @@ impl Home {
             .env("PATH", format!("{}:{path}", self.0.join("bin").display()))
             .env("T", &self.0)
             .env("FROM", self.from())
+            .env("IF_THERE", self.0.join("from/state/note.sqlite"))
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -215,6 +230,8 @@ fn a_household_is_filled_from_its_copy_only_where_it_has_none() {
     h.write("data/state/gateway", "in");
     h.write("dumps/household.sqlite", "who was in it");
     h.write("dumps/chat.sqlite", "what was said");
+    h.write("dumps/calendar.sqlite", "what is on");
+    h.write("dumps/note.sqlite", "what was noted");
     h.write("data/state/chat.sqlite", "what was said since");
     // Cut off while it was filled.
     h.write("data/state/household.part", "who w");
@@ -226,6 +243,8 @@ fn a_household_is_filled_from_its_copy_only_where_it_has_none() {
     );
     assert_eq!(h.read("data/state/household.sqlite"), "who was in it");
     assert_eq!(h.read("data/state/chat.sqlite"), "what was said since");
+    assert_eq!(h.read("data/state/calendar.sqlite"), "what is on");
+    assert_eq!(h.read("data/state/note.sqlite"), "what was noted");
     let mode = fs::metadata(h.0.join("data/state/household.sqlite")).unwrap();
     assert_eq!(mode.permissions().mode() & 0o077, 0, "for its owner alone");
 }
@@ -259,6 +278,20 @@ fn both_databases_are_copied_whole_or_the_backup_is_told() {
     assert_eq!(h.read("dumps/household.sqlite"), "who is in it");
     assert_eq!(h.read("dumps/kavita.sqlite"), "what is read");
     assert!(!h.has("dumps/wrong"));
+    // An older version keeps no notes; a newer one's are copied, or the
+    // backup is told.
+    assert!(!h.has("dumps/note.sqlite"));
+    h.write("from/state/note.sqlite", "what was noted");
+    h.write("dumps/ask", "");
+    until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
+    assert_eq!(h.read("dumps/note.sqlite"), "what was noted");
+    h.write("from/state/note.sqlite", "torn");
+    h.write("dumps/ask", "");
+    until("it answers", || !h.has("dumps/ask") && h.has("dumps/wrong"));
+    assert!(!h.has("dumps/done") && !h.has("dumps/note.sqlite"));
+    fs::remove_file(h.0.join("from/state/note.sqlite")).unwrap();
+    h.write("dumps/ask", "");
+    until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
     // One is broken: what was copied before does not pass for it.
     h.write("from/kavita.db", "torn");
     h.write("dumps/ask", "");
@@ -277,4 +310,33 @@ fn both_databases_are_copied_whole_or_the_backup_is_told() {
     h.write("dumps/ask", "");
     until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
     assert!(!h.has("dumps/wrong") && !h.has("dumps/kavita.sqlite"));
+}
+
+#[test]
+fn a_database_that_nobody_has_open_is_copied_as_well() {
+    let h = Home::new("closed");
+    h.write("from/state/household.sqlite", "who is in it");
+    h.write("from/kavita.db", "what is read");
+    // An older version runs again, and has no use for it.
+    h.write("from/state/note.sqlite", WITH_LOG);
+    let _run = h.start("dot-dump/dump.sh");
+    h.write("dumps/ask", "");
+    until("it answers", || !h.has("dumps/ask") && h.has("dumps/done"));
+    assert_eq!(h.read("dumps/note.sqlite"), WITH_LOG);
+    // Not one that someone opens or closes meanwhile, nor one without a log,
+    // which may be written to without a sign.
+    for text in [
+        &format!("{WITH_LOG}, and is opened"),
+        &format!("{WITH_LOG}, and is locked, then closed"),
+        "it is locked",
+    ] {
+        h.write("from/state/note.sqlite", text);
+        if text.contains("closed") {
+            h.write("from/state/note.sqlite-wal", "");
+        }
+        h.write("dumps/ask", "");
+        until(text, || !h.has("dumps/ask") && h.has("dumps/wrong"));
+        assert!(!h.has("dumps/done") && !h.has("dumps/note.sqlite"));
+        let _ = fs::remove_file(h.0.join("from/state/note.sqlite-wal"));
+    }
 }

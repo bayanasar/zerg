@@ -1912,6 +1912,35 @@ mod tests {
         assert_eq!(*at, crate::manifest::LINK_PORT.to_string());
     }
 
+    /// A database that is written to is copied from its dump, so one that the
+    /// dump leaves out is in no copy that can be relied on.
+    #[test]
+    fn every_database_of_the_household_is_dumped_and_filled_again() {
+        let files = rendered(&Manifest::home(), &home_answers()).files;
+        let left_out: Vec<&str> = files["config/restic/not-backed-up"]
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("/data/household/dot/state/")?
+                    .strip_suffix(".sqlite")
+            })
+            .collect();
+        assert_eq!(left_out, ["household", "chat", "calendar", "note"]);
+        let m = Manifest::home();
+        let of = |name: &str| {
+            let all = m.services.iter().flat_map(|s| &s.containers);
+            all.into_iter().find(|c| c.name == name).unwrap()
+        };
+        let dumped: Vec<String> = left_out
+            .iter()
+            .map(|name| format!("/from/state/{name}.sqlite"))
+            .collect();
+        let env = &of("dot-dump").env;
+        let copied = format!("{} {}", env["FROM"], env["IF_THERE"]);
+        assert_eq!(copied, dumped.join(" "));
+        let filled = format!("for name in {}; do", left_out.join(" "));
+        assert!(of("dot").files["start.sh"].contains(&filled), "{filled}");
+    }
+
     #[test]
     fn a_home_backs_up_all_but_what_it_makes_again() {
         let files = rendered(&Manifest::home(), &home_answers()).files;
@@ -1922,6 +1951,8 @@ mod tests {
             "page/www",
             "backup/state",
             "household/dot/state/chat.sqlite-wal",
+            "household/dot/state/calendar.sqlite",
+            "household/dot/state/note.sqlite-shm",
             "library/kavita/kavita.db",
             "files/beside/program",
         ] {

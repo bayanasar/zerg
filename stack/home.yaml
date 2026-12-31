@@ -266,7 +266,8 @@ services:
           - { data: page, at: /page, owner: "10001:10001" }
 
   # ------------------------------------------------------------- household
-  # The household's log, and chat between the people in it.
+  # The household's log, and the chat, calendars and notes of the people in
+  # it.
   - name: household
     component: kuri-dot
     # Copies of a database that is written to may not be whole. The dumps
@@ -278,6 +279,12 @@ services:
       - dot/state/chat.sqlite
       - dot/state/chat.sqlite-wal
       - dot/state/chat.sqlite-shm
+      - dot/state/calendar.sqlite
+      - dot/state/calendar.sqlite-wal
+      - dot/state/calendar.sqlite-shm
+      - dot/state/note.sqlite
+      - dot/state/note.sqlite-wal
+      - dot/state/note.sqlite-shm
     containers:
       - name: dot
         image_of: gateway
@@ -289,7 +296,7 @@ services:
             set -eu
             umask 077
             mkdir -p /data/state
-            for name in household chat; do
+            for name in household chat calendar note; do
               dump=/dumps/$name.sqlite
               if [ ! -e "/data/state/$name.sqlite" ] && [ -e "$dump" ]; then
                 # What a run that was cut off left would keep its own mode.
@@ -677,7 +684,9 @@ services:
         depends_on: [dot-dump, kavita-dump]
 
       # Waits to be asked, then copies each database in FROM, whole or not
-      # at all.
+      # at all, and those in IF_THERE: a version from before they were kept
+      # has none, and is still to be backed up, not least before a newer one
+      # takes its place.
       - name: dot-dump
         image_of: gateway
         licence: blessing
@@ -685,20 +694,38 @@ services:
         user: "10002:10002"
         env:
           FROM: /from/state/household.sqlite /from/state/chat.sqlite
+          IF_THERE: /from/state/calendar.sqlite /from/state/note.sqlite
         files: &dump
           dump.sh: |
             set -u
             umask 077
             cd /dumps
             trap 'exit 0' TERM INT
+            copy() {
+              sqlite3 "file:$1?mode=ro" ".timeout 20000" ".backup $2" && return
+              # One with a log beside it (the byte says so) cannot be opened
+              # from here once its last user closed it and took the log
+              # along, as when an older version runs again that has no use
+              # for it. All is in the one file then, which is copied if it is
+              # the same after as before and no one has it open.
+              was=$(sha256sum < "$1")
+              [ "$(dd if="$1" bs=1 skip=18 count=1 2>/dev/null)" = "$(printf '\002')" ] \
+                && sqlite3 "file:$1?immutable=1" ".backup $2" \
+                && [ ! -e "$1-wal" ] \
+                && [ "$(sha256sum < "$1")" = "$was" ]
+            }
             all() {
               # A service that this home does not run has none: its directory
               # is not mounted at all then.
               [ -d /from ] || return 0
-              for from in $FROM; do
+              there=
+              for from in ${IF_THERE-}; do
+                if [ -e "$from" ]; then there="$there $from"; fi
+              done
+              for from in $FROM $there; do
                 name=${from##*/}
                 name=${name%.*}
-                sqlite3 "file:$from?mode=ro" ".timeout 20000" ".backup $name.part" || return 1
+                copy "$from" "$name.part" || return 1
                 [ "$(sqlite3 "$name.part" 'PRAGMA quick_check')" = ok ] || return 1
                 mv "$name.part" "$name.sqlite" || return 1
               done

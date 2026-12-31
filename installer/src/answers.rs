@@ -717,7 +717,7 @@ pub fn ask_tier(input: &mut impl BufRead, output: &mut impl Write) -> std::io::R
     writeln!(
         output,
         "\nThere are two editions:\n  \
-         home     your household's own pub: its files, chat, and who may use what\n  \
+         home     your household's own pub: files, chat, calendars, notes, and who may use what\n  \
          company  a team's workplace: chat, meetings, a wiki, files, and one login for all"
     )?;
     ask_until(input, output, "Which one: home or company", "home", edition)
@@ -850,9 +850,9 @@ fn ask_home(
 
     writeln!(
         output,
-        "\nEvery day it copies who is in the household, their devices, chat and every setting.\n\
-         Best on another disk, so that not both are lost at once. Your own files are not\n\
-         copied: they are yours to back up."
+        "\nEvery day it copies who is in the household, their devices, chat, calendars, notes\n\
+         and every setting. Best on another disk, so that not both are lost at once.\n\
+         Your own files are not copied: they are yours to back up."
     )?;
     a.backup_dir = ask_until(
         input,

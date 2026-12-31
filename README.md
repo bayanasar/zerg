@@ -176,9 +176,10 @@ wiki's settings too.
 ## A home
 
 The other edition is for the people you live with. It runs pub: one page for
-every day, with your household's files and chat, and one where whoever has
-the say decides who gets in and what each may use. Nobody has a password:
-each phone and computer is let in once, by a link or a code to scan.
+every day, with your household's files, chat, calendars and notes, and one
+where whoever has the say decides who gets in and what each may use. Nobody
+has a password: each phone and computer is let in once, by a link or a code
+to scan.
 
 **It is not yet for everyone.** No release brings the image of pub's programs,
 so that you first build it from source, once, which takes about an hour.
@@ -258,12 +259,13 @@ the NAS was switched off.
 Have your router always give this machine the same address, since the program
 looks for it there. If it changed all the same, run `sudo zerg install` again.
 
-**The copies** hold who is in the household, their devices, chat, how far each
-has read, every setting and key. They do not hold the files in your folder: back those up
-yourself. ["Backups"](#backups) and ["Restoring"](#restoring) work as they do
-for a company. Put a copy of your folder in its place first; a restored home
-does not start without it, unless you make an empty one. Every device gets in
-as before, if the home has the same name.
+**The copies** hold who is in the household, their devices, chat, calendars,
+notes, how far each has read, every setting and key. They do not hold the
+files in your folder: back those up yourself. ["Backups"](#backups) and
+["Restoring"](#restoring) work as they do for a company. Put a copy of your
+folder in its place first; a restored home does not start without it, unless
+you make an empty one. Every device gets in as before, if the home has the
+same name.
 
 **Not yet.** Pub's app for phones and the assistant cannot be added yet.
 
