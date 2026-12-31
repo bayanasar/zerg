@@ -267,6 +267,12 @@ folder in its place first; a restored home does not start without it, unless
 you make an empty one. Every device gets in as before, if the home has the
 same name.
 
+**A new version** of `zerg` comes as it does for a company (["Changing
+something"](#changing-something)), but for the page for every day: your home
+goes on with the one it has, since you may have had it changed. The new one
+waits on the setup page, under "Apps", and "Use" gives it to every device.
+You can go back there too.
+
 **Not yet.** Pub's app for phones and the assistant cannot be added yet.
 
 ## Changing something
