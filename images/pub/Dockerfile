@@ -25,7 +25,11 @@ ADD https://github.com/kuriyen/kuri-app.git#3256bb7b06027bf474dea2b16278cf03d232
 FROM docker.io/library/rust:1.97.0-alpine3.22 AS rust
 RUN apk add --no-cache musl-dev git
 # The sources' rust-toolchain.toml name what only a developer needs besides.
+# What cargo downloads is kept in a directory that the stages share, and whole:
+# they are built at the same time, and the lock by which one cargo waits for
+# another is a file at its top.
 ENV RUSTUP_TOOLCHAIN=1.97.0 \
+    CARGO_HOME=/cargo \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_TARGET_DIR=/target \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -36,24 +40,21 @@ ARG JOBS=default
 FROM rust AS gateway
 COPY --from=kuri-link / /src
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/cargo \
     cargo build --release --locked --jobs "$JOBS" -p kuri-link-gateway \
     && install -D -t /out /target/release/kuri-link-gateway
 
 FROM rust AS dot
 COPY --from=kuri-dot / /src
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/cargo \
     cargo build --release --locked --jobs "$JOBS" -p kuri-dot \
     && install -D -t /out /target/release/kuri-dot
 
 FROM rust AS pub
 COPY --from=kuri-pub / /src
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/cargo \
     cargo build --release --locked --jobs "$JOBS" \
         -p kuri-pub-setup -p kuri-pub-files -p kuri-pub-follow -p kuri-pub-library \
     && install -D -t /out /target/release/kuri-pub-setup \
@@ -65,13 +66,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # linker here, since it has musl for each of them.
 FROM rust AS file-server
 RUN apk add --no-cache zig \
-    && cargo install --locked cargo-zigbuild@0.25.0 \
+    && cargo install --locked --root /usr/local cargo-zigbuild@0.25.0 \
     && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
         armv7-unknown-linux-musleabihf
 COPY --from=kuri-pub / /src
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/cargo \
     for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
         armv7-unknown-linux-musleabihf; do \
         cargo zigbuild --release --locked --jobs "$JOBS" --target "$target" -p kuri-pub-files \
@@ -82,7 +82,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust AS names
 COPY . /src
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/cargo \
     cargo build --release --locked --jobs "$JOBS" -p zerg-names \
     && install -D -t /out /target/release/zerg-names
 
