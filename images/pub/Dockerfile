@@ -15,10 +15,10 @@ FROM scratch AS kuri-dot
 ADD https://github.com/kuriyen/kuri-dot.git#4684d835d18585aa51b2e2d65a13f3cab80c8039 /
 
 FROM scratch AS kuri-pub
-ADD https://github.com/kuriyen/kuri-pub.git#db1c3ac8d285edcc5660ffbecf824ea360c8d8ff /
+ADD https://github.com/kuriyen/kuri-pub.git#346ddf386f47e4f43409f69ef47021aebb1adc72 /
 
 FROM scratch AS kuri-app
-ADD https://github.com/kuriyen/kuri-app.git#3256bb7b06027bf474dea2b16278cf03d2329b16 /
+ADD https://github.com/kuriyen/kuri-app.git#c2a006525dccfec01beddb18863376bc5046e9ec /
 
 # Programs for musl, which are static: nothing of the image they end up in is
 # theirs to depend on.
